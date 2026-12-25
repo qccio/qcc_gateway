@@ -135,8 +135,8 @@ public final class GatewayServer {
         boolean[] stopping = {false};
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             stopping[0] = true;
+            srv.stop();                                        // 通知要经网络进程发出，所以它最后停
             if (child[0] != null) child[0].destroy();
-            srv.stop();
             audit.write("stop");
         }));
         log.info("nodeId  " + nodeKey[0].addr());

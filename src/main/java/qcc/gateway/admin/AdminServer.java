@@ -60,7 +60,14 @@ public final class AdminServer {
         timer.scheduleWithFixedDelay(this::recheck, cfg.recheckSeconds, cfg.recheckSeconds, TimeUnit.SECONDS);
     }
 
-    public void stop() { try { srv.close(); } catch (IOException ignored) { } timer.shutdownNow(); shells.hangupAll(); for (Handshake.Accepted a : live.keySet()) a.conn().close("网关停止"); }
+    /** 先告诉在线的客户端“网关正在停止”（它们立即显示，不再当成网络抖动去重连），再挂断终端。最多约 4 秒。 */
+    public void stop() {
+        try { srv.close(); } catch (IOException ignored) { }
+        timer.shutdownNow();
+        for (Handshake.Accepted a : live.keySet()) a.conn().goaway(Err.STOPPING, "服务器正在重启或网关已停止，请稍后重新登录");
+        for (int i = 0; i < 20 && !live.isEmpty(); i++) try { Thread.sleep(100); } catch (InterruptedException e) { break; }
+        shells.hangupAll();
+    }
 
     /** 每隔一段时间复查授权与到期。 */
     void recheck() {
