@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
  *     verify <安装包>    核对安装包的发布签名（同目录的 .sig），输出版本号
  *     check          自检：连接本机端口并核对 nodeId / adminId
  *     audit          核对审计日志的哈希链
+ *     mail login | test | status | logout   安全事件邮件
  */
 public final class GatewayServer {
     private static final Log log = new Log("网关");
@@ -81,7 +82,8 @@ public final class GatewayServer {
                 System.out.println(bad == 0 ? "审计日志完整" : "审计日志从第 " + bad + " 行开始不一致");
                 if (bad != 0) System.exit(1);
             }
-            default -> { System.err.println("未知命令 " + cmd + "（start / keys / add / remove / info / verify / check / audit）"); System.exit(2); }
+            case "mail" -> System.exit(Notifier.command(cfg.path(""), arg, String.valueOf(ids(cfg).get("adminId"))));
+            default -> { System.err.println("未知命令 " + cmd + "（start / keys / add / remove / info / verify / check / audit / mail）"); System.exit(2); }
         }
     }
 
@@ -108,7 +110,8 @@ public final class GatewayServer {
 
         Audit audit = new Audit(cfg.path("audit.log"));
         long bad = Audit.verify(cfg.path("audit.log"));
-        if (bad != 0) log.warn("审计日志从第 " + bad + " 行开始不一致：可能被改动过");
+        new Notifier(cfg.path(""), admin.addr(), null).start(audit, cfg.path("audit.log"));
+        if (bad != 0) { log.warn("审计日志从第 " + bad + " 行开始不一致：可能被改动过"); audit.write("audit.broken", "line", bad); }
         audit.write("start", "nodeId", nodeKey[0].addr(), "adminId", admin.addr());
         Access access = new Access(cfg, audit);
 
@@ -222,10 +225,12 @@ public final class GatewayServer {
 
     private static String uri(GatewayConfig cfg, Map<String, Object> ids) throws IOException {
         String host = cfg.publicHost;
-        if (host.isEmpty()) try (DatagramSocket s = new DatagramSocket()) {        // 不发送数据，只查询出口网卡地址
-            s.connect(new InetSocketAddress("1.1.1.1", 53));
-            host = s.getLocalAddress().getHostAddress();
-        } catch (IOException | RuntimeException e) { host = "127.0.0.1"; }
+        // 不发送数据，只查询出口网卡地址；没有 IPv4 时用 IPv6
+        for (String to : List.of("1.1.1.1", "2606:4700:4700::1111")) if (host.isEmpty()) try (DatagramSocket s = new DatagramSocket()) {
+            s.connect(new InetSocketAddress(to, 53));
+            if (!s.getLocalAddress().isAnyLocalAddress()) host = s.getLocalAddress().getHostAddress().replaceAll("%.*", "");
+        } catch (IOException | RuntimeException ignored) { }
+        if (host.isEmpty()) host = "127.0.0.1";
         return "qccgw://" + (host.indexOf(':') >= 0 ? "[" + host + "]" : host) + ":" + cfg.port + "/?admin=" + ids.get("adminId") + "&node=" + ids.get("nodeId");
     }
 
@@ -240,6 +245,7 @@ public final class GatewayServer {
             ok &= r.equals("正常");
             System.out.println(k + "  " + ids.get(k) + "  " + r);
         }
+        System.out.println("邮件通报  " + Notifier.status(cfg.path("")));
         if (!ok) System.exit(1);
     }
 

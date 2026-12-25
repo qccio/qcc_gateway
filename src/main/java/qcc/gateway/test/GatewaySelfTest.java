@@ -230,11 +230,70 @@ public final class GatewaySelfTest {
         Path log = home.resolve("audit.log"), cp = home.resolve("tamper.log");
         ok("哈希链完整", Audit.verify(log) == 0);
         List<String> ls = new ArrayList<>(Files.readAllLines(log));
-        ls.set(3, ls.get(3).replaceFirst("10\\.0", "10.9"));
+        ls.set(3, ls.get(3).replace("\"event\":\"", "\"event\":\"x"));
         Files.write(cp, ls);
         ok("改动第 4 行能被发现", Audit.verify(cp) == 5);
+
+        System.out.println("9. 安全邮件（模拟发信）");
+        mail(Files.createTempDirectory(home, "mail"));
         System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
+    }
+
+    static void until(java.util.function.BooleanSupplier c) throws InterruptedException { for (int i = 0; i < 200 && !c.getAsBoolean(); i++) Thread.sleep(50); }
+
+    static void mail(Path h) throws Exception {
+        List<String> out = java.util.Collections.synchronizedList(new ArrayList<>());
+        boolean[] down = {false};
+        qcc.gateway.Notifier.Opener op = x -> new qcc.gateway.Notifier.Sender() {
+            @Override public List<String> send(List<String> to, String subject, String body) throws IOException { if (down[0]) throw new IOException("断网"); out.add(subject + "\n" + body); return List.of(); }
+            @Override public void keep() { }
+        };
+        java.util.function.Supplier<qcc.gateway.Notifier> mk = () -> { var n = new qcc.gateway.Notifier(h, "Qadmin", op); n.gatherMs = 200; n.laterMs = 1_500; n.retryMs = 300; return n; };
+        Path f = h.resolve("audit.log");
+        Audit a = new Audit(f);
+        mk.get().start(a, f);
+        a.write("login.ok", "addr", "Qold", "name", "x", "ip", "1.1.1.1", "device", "d", "minutes", 5L);
+        Thread.sleep(400);
+        qcc.gateway.Notifier.save(h, "gw@qccio.com", "a@qccio.com,b@qccio.com", "测试机");
+        for (int i = 0; i < 2; i++) a.write("login.ok", "addr", "Qw", "name", "wang", "ip", "2001:db8::5", "device", "Mac\nX: 1", "minutes", 120L);
+        until(() -> out.size() == 1);
+        ok("启用前的事件不发；一次登录的两条连接合成一封", out.size() == 1 && out.get(0).startsWith("[测试机] 登录成功：wang 来自 2001:db8::5\n") && out.get(0).contains("#2、#3") && !out.get(0).contains("Qold"));
+        ok("设备名里的换行被去掉", out.get(0).contains("Mac X: 1"));
+        a.write("login.resume", "addr", "Qw", "name", "wang", "ip", "2001:db8::9", "device", "Mac\nX: 1", "minutes", 100L);
+        a.write("shell.open", "addr", "Qw");
+        Thread.sleep(500);
+        ok("同一网络断线恢复不发", out.size() == 1);
+        a.write("login.resume", "addr", "Qw", "name", "wang", "ip", "9.9.9.9", "device", "Mac\nX: 1", "minutes", 100L);
+        until(() -> out.size() == 2);
+        ok("会话换了来源 IP 会通报", out.size() == 2 && out.get(1).contains("9.9.9.9"));
+        for (int i = 0; i < 30; i++) a.write("login.fail", "addr", null, "ip", "5.5.5." + i % 3, "reason", "没有授权", "count", 1L);
+        Thread.sleep(700);
+        boolean quiet = out.size() == 2;
+        until(() -> out.size() == 3);
+        ok("登录失败汇总成一封", quiet && out.size() == 3 && out.get(2).startsWith("[测试机] 登录失败 30 次") && out.get(2).contains("10 次  5.5.5.1"));
+        down[0] = true;
+        a.write("start");
+        Thread.sleep(700);
+        String st = qcc.gateway.Notifier.status(h);
+        down[0] = false;
+        until(() -> out.size() == 4);
+        ok("发送失败会重试，状态可见", st.contains("失败") && st.contains("断网") && out.size() == 4 && out.get(3).contains("网关启动") && qcc.gateway.Notifier.status(h).contains("正常"));
+        down[0] = true;
+        a.write("keys.changed", "added", "eve Qe", "removed", "", "changed", "");
+        Thread.sleep(500);
+        Audit b = new Audit(f);                                    // 相当于进程重启：新实例从上次发到的序号继续
+        List<String> before = List.copyOf(out);
+        down[0] = false;
+        until(() -> out.size() > before.size());
+        Files.writeString(h.resolve("mail.sent"), "0\n");
+        out.clear();
+        mk.get().start(b, f);
+        b.write("start");
+        until(() -> !out.isEmpty());
+        ok("重启后补发没有发出的事件", !out.isEmpty() && out.get(0).contains("eve Qe") && out.get(0).contains("等 "));
+        Files.writeString(h.resolve("mail.properties"), "from=a@b.c\nto=x@y.z\nrcpt=1\n");
+        ok("写错配置项会提示", qcc.gateway.Notifier.status(h).contains("rcpt"));
     }
 
     /** 模拟远距离线路：每个方向延迟 ms 毫秒，不限带宽。 */

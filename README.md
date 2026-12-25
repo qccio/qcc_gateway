@@ -28,9 +28,17 @@ curl -fsSL https://github.com/qccio/qcc_gateway/releases/latest/download/get.sh 
 | `qccgw keys` / `add` / `remove` | 查看、添加、删除维护者的公钥 |
 | `qccgw upgrade` | 升级；新版本必须有发布者的 ML-DSA-87 签名，启动失败自动退回 |
 | `qccgw ssh off` → `confirm` | 关闭 SSH；10 分钟内没有从 Qcc_term 确认就自动恢复 |
+| `qccgw mail login` / `test` | 每次登录立即发邮件通报；用 Qmail 手机授权，见下 |
 | `qccgw audit` | 核对审计日志的哈希链 |
 
 配置：`/var/lib/qccgateway/gateway.properties`（说明见 `gateway.properties.example`）。公钥：`/var/lib/qccgateway/authorized/`。
+
+## 登录邮件 / Login alerts
+
+1. 准备一个专门的 Qmail 发件邮箱，在手机 Qmail 里用「授权登录」生成授权码。
+2. 在服务器上执行 `qccgw mail login`，粘贴授权码，输入密码和收件人，自动发送测试邮件。
+
+立即通报：登录成功、会话换了来源 IP、证书名单变化、网关启动。登录失败和被封锁的来源每 10 分钟汇总。配置在 `/var/lib/qccgateway/mail.properties`，修改后自动生效。
 
 ## 安全设计 / Security
 

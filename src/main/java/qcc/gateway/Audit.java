@@ -13,12 +13,13 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Map;
 
-/** 审计日志：每行一个 JSON，带序号 n 与前一行的哈希 prev —— 删改中间任何一行都能发现。后续的安全邮件从这里取事件。 */
+/** 审计日志：每行一个 JSON，带序号 n 与前一行的哈希 prev —— 删改中间任何一行都能发现。安全邮件（Notifier）从这里取事件。 */
 public final class Audit {
     private static final Log log = new Log("审计");
     private final Path file;
     private long n;
     private String prev = "";
+    private java.util.function.Consumer<Map<String, Object>> listener;
 
     public Audit(Path file) throws IOException {
         this.file = file;
@@ -28,6 +29,8 @@ public final class Audit {
         for (String l : all) if (!l.isBlank()) { n++; prev = Sha3.hashUtf8Hex(l); }
     }
 
+    synchronized void listen(java.util.function.Consumer<Map<String, Object>> l) { listener = l; }
+
     public synchronized void write(String event, Object... kv) {
         Map<String, Object> m = Stream.map("n", ++n, "at", System.currentTimeMillis(), "event", event);
         m.putAll(Stream.map(kv));
@@ -36,6 +39,7 @@ public final class Audit {
         prev = Sha3.hashUtf8Hex(line);
         try { Files.write(file, (line + "\n").getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND); }
         catch (IOException e) { log.warn("写审计日志失败：" + e.getMessage()); }
+        if (listener != null) listener.accept(m);
         log.info(event + " " + Json.write(Stream.map(kv)));
     }
 

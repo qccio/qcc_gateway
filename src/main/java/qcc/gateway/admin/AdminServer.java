@@ -98,7 +98,7 @@ public final class AdminServer {
             QsslStream.Outer first = QsslStream.readOuter(l.in, 1 + 64 * 1024);
             Handshake.Accepted a = Handshake.accept(l, first, me, access, resumes);
             Handshake.Principal p = a.who();
-            long left = Math.max(0, p.expiresAt() - System.currentTimeMillis()) / 60_000;
+            long left = Math.round(Math.max(0, p.expiresAt() - System.currentTimeMillis()) / 60_000.0);
             audit.write(a.resumed() ? "login.resume" : "login.ok", "addr", p.addr(), "name", p.name(), "ip", ip, "device", p.device(), "minutes", left);
             live.put(a, true);
             a.conn().run((s, req) -> open(s, req, p), () -> {

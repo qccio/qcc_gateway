@@ -49,6 +49,7 @@ public final class Access implements Handshake.Auth {
     private final Audit audit;
     private volatile Map<String, Member> members = Map.of();
     private String stamp = "";
+    private boolean loaded;
     private record Fail(int count, long first, long blockedUntil) {}
     private final Map<String, Fail> fails = new ConcurrentHashMap<>();
 
@@ -89,9 +90,20 @@ public final class Access implements Handshake.Auth {
                 Member x = parse(Files.readString(p), p);
                 if (m.putIfAbsent(x.addr, x) != null) throw new IllegalArgumentException("与 " + m.get(x.addr).file.getFileName() + " 是同一个公钥");
             } catch (IOException | RuntimeException e) { log.warn("忽略 " + p.getFileName() + "：" + e.getMessage()); }
+            Map<String, Member> was = members;
             members = m;
+            if (audit != null && loaded) changed(was, m);
+            loaded = true;
             if (audit != null) log.info("已加载 " + m.size() + " 个公钥" + (m.isEmpty() ? "" : "：" + String.join("、", m.values().stream().map(x -> x.name + " " + x.addr).toList())));
         } catch (IOException e) { log.warn("读取 " + dir + " 失败，继续使用原来的名单：" + e.getMessage()); }
+    }
+
+    /** 名单变化写入审计（并由它触发邮件）。 */
+    private void changed(Map<String, Member> was, Map<String, Member> now) {
+        List<String> add = now.values().stream().filter(x -> !was.containsKey(x.addr)).map(x -> x.name + " " + x.addr).toList();
+        List<String> del = was.values().stream().filter(x -> !now.containsKey(x.addr)).map(x -> x.name + " " + x.addr).toList();
+        List<String> mod = now.values().stream().filter(x -> was.get(x.addr) != null && !was.get(x.addr).equals(x)).map(x -> x.name + " " + x.addr + " 用户 " + String.join(",", x.users)).toList();
+        if (!add.isEmpty() || !del.isEmpty() || !mod.isEmpty()) audit.write("keys.changed", "added", String.join("；", add), "removed", String.join("；", del), "changed", String.join("；", mod));
     }
 
     private Member parse(String text, Path file) {

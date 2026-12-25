@@ -1,10 +1,11 @@
 plugins { id 'java' }
 
 group = 'qcc.gateway'
-version = '0.2.1'
+version = '0.3.0'
 
 dependencies {
     implementation files('libs/qccauth.jar')   // 来自 github.com/yikeba/qccauth（含 BouncyCastle）
+    implementation files('libs/qccmailclient.jar')   // Qmail 发信，来自 qccmailclient 工程
 }
 
 java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
@@ -16,6 +17,6 @@ jar {
     archiveFileName = 'qcc_gateway.jar'
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
-    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/*.EC', 'module-info.class', 'META-INF/versions/*/module-info.class'
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/*.EC', 'module-info.class', 'META-INF/versions/*/module-info.class', 'qcc/qmail/test/**'
     manifest { attributes('Main-Class': 'qcc.gateway.GatewayServer', 'Enable-Native-Access': 'ALL-UNNAMED', 'Multi-Release': 'true') }
 }
