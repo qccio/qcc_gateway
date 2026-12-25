@@ -1,0 +1,21 @@
+plugins { id 'java' }
+
+group = 'qcc.gateway'
+version = '0.2.0'
+
+dependencies {
+    implementation files('libs/qccauth.jar')   // 来自 github.com/yikeba/qccauth（含 BouncyCastle）
+}
+
+java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+// ./gradlew jar → build/libs/qcc_gateway.jar（单个 fat jar）
+jar {
+    archiveFileName = 'qcc_gateway.jar'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/*.EC', 'module-info.class', 'META-INF/versions/*/module-info.class'
+    manifest { attributes('Main-Class': 'qcc.gateway.GatewayServer', 'Enable-Native-Access': 'ALL-UNNAMED', 'Multi-Release': 'true') }
+}

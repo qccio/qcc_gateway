@@ -1,0 +1,94 @@
+#!/bin/sh
+# Qcc_Gateway 运维命令。安装后在任何目录执行：
+#   qccgw status | log | restart | stop | start
+#   qccgw keys | add <公钥文件> | remove <名称或地址>      管理 authorized 目录里的公钥
+#   qccgw info | check | audit
+#   qccgw upgrade [安装包]     升级：不带文件 = 下载最新正式版；必须通过发布签名
+#   qccgw upgrade --unsigned <安装包>     安装自己编译的版本（不验签）
+#   qccgw ssh status | off | confirm | on
+#     off      停止 SSH，10 分钟后自动恢复（期间重启服务器也会恢复）
+#     confirm  从 Qcc_term 终端执行：确认后才永久关闭
+#     on       重新打开 SSH
+APP=/opt/qccgateway; DATA=/var/lib/qccgateway; UNIT=qcc-gateway; KEEP=$DATA/ssh.units; TIMER=qcc-ssh-restore
+[ "$(id -u)" = 0 ] || { echo "需要 root"; exit 1; }
+if [ -x "$APP/current/runtime/bin/java" ]; then JAVA=$APP/current/runtime/bin/java; else JAVA=$(cat "$APP/java" 2>/dev/null || echo java); fi
+gw() { "$JAVA" -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -jar "$APP/current/qcc_gateway.jar" "$@" -c "$DATA/gateway.properties"; }
+
+ssh_units() { for u in ssh.socket sshd.socket ssh.service sshd.service; do
+  # 别名（sshd.service → ssh.service）只算一次
+  [ "$(systemctl show -p Id --value "$u" 2>/dev/null)" = "$u" ] && [ "$(systemctl show -p LoadState --value "$u")" = loaded ] && echo "$u"; done; }
+# 是否从 SSH 登录进来的（su / sudo 之后环境变量可能丢失，所以沿父进程查）
+from_ssh() { p=$$; while [ "$p" -gt 1 ] 2>/dev/null; do
+  case "$(cat /proc/$p/comm 2>/dev/null)" in sshd*) return 0;; esac
+  p=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f2); [ -n "$p" ] || break; done; return 1; }
+
+ssh_off() {
+  gw check || { echo "网关自检没有通过，不能关闭 SSH"; exit 1; }
+  ls "$DATA"/authorized/*.dsapublic >/dev/null 2>&1 || { echo "还没有公钥，不能关闭 SSH"; exit 1; }
+  systemctl is-enabled -q $UNIT || { echo "网关没有设为开机自启，不能关闭 SSH"; exit 1; }
+  units=$(ssh_units); [ -n "$units" ] || { echo "没有找到 SSH 服务"; exit 1; }
+  if [ ! -s "$KEEP" ]; then
+    for u in $units; do echo "$u $(systemctl is-enabled "$u" 2>/dev/null) $(systemctl is-active "$u" 2>/dev/null)"; done >"$KEEP.tmp" && mv "$KEEP.tmp" "$KEEP"; fi
+  systemctl stop $TIMER.timer 2>/dev/null; systemctl reset-failed $TIMER.service 2>/dev/null
+  # 先安排好恢复，再停止；安排失败就不停
+  systemd-run --quiet --on-active=10min --unit=$TIMER "$APP/current/qccgw" ssh on || { echo "无法安排自动恢复，SSH 没有改动"; exit 1; }
+  systemctl stop $units
+  echo "SSH 已停止，10 分钟后自动恢复。"
+  echo "请重新打开一个 Qcc_term 终端，确认能登录后在里面执行：qccgw ssh confirm"
+}
+ssh_confirm() {
+  [ -s "$KEEP" ] || { echo "请先执行 qccgw ssh off"; exit 1; }
+  from_ssh && { echo "你现在是通过 SSH 连接的。请从 Qcc_term 终端执行，证明没有 SSH 也能登录"; exit 1; }
+  systemctl is-active -q $TIMER.timer || { echo "已超过 10 分钟，SSH 已恢复。请重新执行 qccgw ssh off"; exit 1; }
+  units=$(ssh_units); systemctl disable --now $units 2>/dev/null
+  systemctl stop $TIMER.timer
+  echo "SSH 已关闭，重启后也不会启动。需要时执行 qccgw ssh on；万一无法登录，请用服务商网页控制台（VNC）执行同一条命令。"
+}
+ssh_on() {
+  systemctl stop $TIMER.timer 2>/dev/null
+  if [ -s "$KEEP" ]; then
+    while read -r u en act; do
+      [ "$en" = enabled ] && systemctl enable -q "$u" 2>/dev/null
+      [ "$act" = active ] && systemctl start "$u"
+    done <"$KEEP"; rm -f "$KEEP"
+  else for u in $(ssh_units); do case $u in *.service) systemctl enable -q "$u" 2>/dev/null; systemctl start "$u";; esac; done; fi
+  echo "SSH 已打开"
+}
+ssh_status() {
+  for u in $(ssh_units); do echo "$u  $(systemctl is-active "$u")  开机启动：$(systemctl is-enabled "$u" 2>/dev/null)"; done
+  if systemctl is-active -q $TIMER.timer; then echo "等待确认：到时间会自动恢复"; systemctl list-timers --no-pager $TIMER.timer | sed -n 2p; fi
+}
+
+URL=https://github.com/qccio/qcc_gateway/releases
+fetch() { if command -v curl >/dev/null; then curl -fsSL -o "$2" "$1"; else wget -qO "$2" "$1"; fi; }
+upgrade() {
+  T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+  if [ "$1" = --unsigned ]; then
+    [ -f "$2" ] || { echo "找不到安装包"; exit 1; }; echo "注意：不核对发布签名"; F=$2
+  else
+    if [ -n "$1" ]; then F=$(readlink -f "$1") || exit 1
+    else
+      case "$(uname -m)" in x86_64|amd64) A=x64 ;; *) A=aarch64 ;; esac
+      F=$T/qcc_gateway-$A.tar.gz; echo "下载最新版…"
+      fetch "$URL/latest/download/qcc_gateway-$A.tar.gz.sig" "$F.sig" && fetch "$URL/latest/download/qcc_gateway-$A.tar.gz" "$F" || { echo "下载失败"; exit 1; }
+    fi
+    # 由正在运行的版本核对新版本
+    V=$(gw verify "$F") || exit 1; C=$(cat "$APP/current/VERSION" 2>/dev/null || echo 0)
+    [ "$V" != "$C" ] || { echo "已经是 $C"; exit 0; }
+    [ "$(printf '%s\n%s\n' "$C" "$V" | sort -V | tail -1)" = "$V" ] || { echo "拒绝：$V 比当前的 $C 旧（旧版本可能有已知漏洞）"; exit 1; }
+    echo "签名有效，升级 $C → $V"
+  fi
+  tar xzf "$F" -C "$T" && sh "$T"/qcc_gateway/install.sh
+}
+
+case "$1" in
+  start|stop|restart) systemctl "$1" $UNIT && [ "$1" != stop ] && sleep 4 && gw check ;;
+  status) systemctl --no-pager -n 0 status $UNIT; gw check ;;
+  log) journalctl -u $UNIT -n 100 -f ;;
+  info|keys|check|audit) gw "$1" ;;
+  add) gw add "$2" ;;
+  upgrade) upgrade "$2" "$3" ;;
+  remove) gw remove "$2" ;;
+  ssh) case "$2" in off) ssh_off ;; confirm) ssh_confirm ;; on) ssh_on ;; status|"") ssh_status ;; *) sed -n 2,14p "$0"; exit 2 ;; esac ;;
+  *) sed -n 2,14p "$0"; exit 2 ;;
+esac

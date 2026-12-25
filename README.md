@@ -1,0 +1,58 @@
+# Qcc_Gateway
+
+Post-quantum remote administration for Linux servers. A replacement for day-to-day SSH: terminal, files and port forwarding over **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM** (QCC-SSL). Client: [qcc_term](https://github.com/yikeba/qcc_term).
+
+用后量子加密管理 Linux 服务器，日常替代 SSH：终端、文件、端口转发。客户端是 Qcc_term。
+
+## 安装 / Install
+
+需要：使用 systemd 的 Linux（x86_64 / aarch64），内存 1 GB 以上，root。不需要安装 Java。
+
+**方法一：用 Qcc_term。** 点 + → 部署新 VPS，输入一次 root 密码，自动完成安装、上传公钥和登录。
+
+**方法二：手工。**
+```bash
+curl -fsSL https://github.com/qccio/qcc_gateway/releases/latest/download/get.sh | sh
+```
+1. 在 Qcc_term 的设置里导出公钥文件（如 `wang.dsapublic`），上传到服务器。
+2. `qccgw add wang.dsapublic`
+3. `qccgw info`，把输出的 `qccgw://…` 粘贴到 Qcc_term。
+
+没有公钥时，网关只等待，不监听端口。
+
+## 日常 / Operations
+
+| 命令 | 作用 |
+|---|---|
+| `qccgw status` / `log` / `restart` | 状态、日志、重启 |
+| `qccgw keys` / `add` / `remove` | 查看、添加、删除维护者的公钥 |
+| `qccgw upgrade` | 升级；新版本必须有发布者的 ML-DSA-87 签名，启动失败自动退回 |
+| `qccgw ssh off` → `confirm` | 关闭 SSH；10 分钟内没有从 Qcc_term 确认就自动恢复 |
+| `qccgw audit` | 核对审计日志的哈希链 |
+
+配置：`/var/lib/qccgateway/gateway.properties`（说明见 `gateway.properties.example`）。公钥：`/var/lib/qccgateway/authorized/`。
+
+## 安全设计 / Security
+
+- 两个进程：监听公网的进程以无特权用户 `qccgw` 运行，看不到管理会话的内容，也冒充不了管理端；root 进程只在本机 Unix 套接字上工作。
+- 每台服务器有自己的身份 adminId，客户端每次连接都验证它的签名。服务器重装后身份改变，客户端会拒绝连接，直到你重新部署。
+- 每次会话使用新的 ML-KEM 密钥，长连接自动换钥。会话最长 6 小时。
+- 文件操作由 Linux 内核按登录的用户判断权限。
+- 边界：拿到服务器 root 的攻击者能控制网关本身。
+
+报告漏洞：dev@qccio.com
+
+## 自己编译 / Build
+
+需要 JDK 25。`libs/qccauth.jar` 由 [qccauth](https://github.com/yikeba/qccauth) 编译得到。
+```bash
+./gradlew jar
+bash deploy/pack.sh
+```
+正式版由 GitHub Actions 打包：推送标签 `v版本号`（与 `Release.VERSION` 一致）即自动发布。
+
+自己编译的版本用 `qccgw upgrade --unsigned 安装包` 安装。测试：`java -cp build/libs/qcc_gateway.jar qcc.gateway.test.GatewaySelfTest`。
+
+## License
+
+Apache-2.0

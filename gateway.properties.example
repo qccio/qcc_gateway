@@ -1,0 +1,32 @@
+# 服务器上的位置：/var/lib/qccgateway/gateway.properties。修改后执行 qccgw restart。
+# 不写的项使用默认值；写错键名会拒绝启动。
+port=9443
+bind=0.0.0.0
+# 连接串里的地址；空 = 自动取出口网卡地址（服务器在 NAT 后面时必须填写）
+publicHost=
+
+# ── 登录账户 ──
+# 一个维护者一个公钥文件，放在 /var/lib/qccgateway/authorized/，自动生效。文件里可以写：
+#   users=root,ops       这个人可用的 Linux 用户，第一个为默认
+#   expires=2027-01-31   到期日
+# 只加载指定的文件（逗号分隔）；空 = 加载全部
+auth.keys=
+# 公钥文件没有写 users 时使用
+admin.users=root
+
+# 会话最长分钟数，上限 360；客户端可以要求更短
+session.maxMinutes=360
+# 断线 10 分钟内免密码恢复
+session.resume=true
+# 删除公钥后最多多少秒生效
+session.recheckSeconds=60
+
+# ── 转发（可选）── target.<名称>=http|tcp://IP:端口；每个目标都必须写 access
+#   public = 任何人；否则填允许的 QCC 地址，逗号分隔
+#target.web=http://127.0.0.1:8080
+#target.web.access=public
+# 目标不在本机时，需要先列入白名单
+#allowTargets=10.0.0.5:3306
+# 写给应用的 X-Forwarded-Proto：qssl 或 https
+http.forwardedProto=qssl
+maxConnections=2000

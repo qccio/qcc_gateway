@@ -1,0 +1,258 @@
+package qcc.gateway.test;
+
+import qcc.auth.crypto.MlDsa87;
+import qcc.gateway.Audit;
+import qcc.gateway.GatewayConfig;
+import qcc.gateway.admin.Access;
+import qcc.gateway.client.GwClient;
+import qcc.gateway.link.Err;
+import qcc.gateway.link.Handshake;
+import qcc.gateway.link.Link;
+import qcc.gateway.link.Stream;
+import qcc.gateway.net.NetServer;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
+/** 进程内自测：连接层、授权名单、转发、审计。只用本机回环和临时目录；不启动终端，不做文件管理，不需要 root，不改动系统。 */
+public final class GatewaySelfTest {
+    static int pass, fail;
+    static final List<String> seen = java.util.Collections.synchronizedList(new ArrayList<>());
+    static void ok(String n, boolean b) { if (b) pass++; else fail++; System.out.println((b ? "  ok   " : "  FAIL ") + n); }
+    interface Act { void run() throws Exception; }
+    static int code(Act a) { try { a.run(); return 0; } catch (Err e) { return e.code; } catch (Stream.Reset e) { return e.code; } catch (Exception e) { return -1; } }
+
+    static String http(GwClient c, String raw) throws Exception {
+        Stream s = c.target("http", "web");
+        s.write(raw.replace("\n", "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        s.eof();
+        return new String(GwClient.all(s), StandardCharsets.ISO_8859_1);
+    }
+
+    static String until(Stream s, String want) throws IOException {
+        StringBuilder b = new StringBuilder();
+        while (b.indexOf(want) < 0) { byte[] d = s.read(); if (d == null) break; b.append(new String(d, StandardCharsets.UTF_8)); }
+        return b.toString();
+    }
+
+    /** 模拟应用：把收到的原始请求写回；/ws 升级后回显。 */
+    static void app(ServerSocket ss) {
+        while (true) try {
+            Socket k = ss.accept();
+            Thread.ofVirtual().start(() -> {
+                try (k) {
+                    InputStream in = k.getInputStream();
+                    OutputStream out = k.getOutputStream();
+                    ByteArrayOutputStream h = new ByteArrayOutputStream();
+                    int c;
+                    while (!h.toString(StandardCharsets.ISO_8859_1).endsWith("\r\n\r\n") && (c = in.read()) >= 0) h.write(c);
+                    if (h.toString().startsWith("GET /ws")) { out.write("HTTP/1.1 101 Switching Protocols\r\n\r\n".getBytes()); in.transferTo(out); return; }
+                    k.setSoTimeout(400);
+                    try { while ((c = in.read()) >= 0) h.write(c); } catch (java.net.SocketTimeoutException ignored) { }
+                    seen.add(h.toString(StandardCharsets.ISO_8859_1));
+                    out.write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".getBytes());
+                    out.write(h.toByteArray());
+                } catch (IOException ignored) { }
+            });
+        } catch (IOException e) { return; }
+    }
+
+    static void echo(ServerSocket ss) {
+        while (true) try { Socket k = ss.accept(); Thread.ofVirtual().start(() -> { try (k) { k.getInputStream().transferTo(k.getOutputStream()); } catch (IOException ignored) { } }); }
+        catch (IOException e) { return; }
+    }
+
+    public static void main(String[] a) throws Exception {
+        Path home = Files.createTempDirectory("gwself");
+        InetAddress lo = InetAddress.getByName("127.0.0.1");
+        ServerSocket web = new ServerSocket(0, 50, lo), db = new ServerSocket(0, 50, lo);
+        Thread.ofPlatform().daemon(true).start(() -> app(web));
+        Thread.ofPlatform().daemon(true).start(() -> echo(db));
+        MlDsa87.Keys owner = MlDsa87.generate(), other = MlDsa87.generate(), adm = MlDsa87.generate(), node = MlDsa87.generate();
+        Handshake.Identity O = GwClient.identity(owner), X = GwClient.identity(other), A = GwClient.identity(adm), N = GwClient.identity(node);
+        int port; try (ServerSocket f = new ServerSocket(0, 1, lo)) { port = f.getLocalPort(); }
+        GatewayConfig cfg = GatewayConfig.parse("port=" + port + "\nbind=127.0.0.1\nsession.maxMinutes=90\ntarget.web=http://127.0.0.1:" + web.getLocalPort() + "\ntarget.web.access=public\ntarget.db=tcp://127.0.0.1:"
+                + db.getLocalPort() + "\ntarget.db.access=" + O.addr() + "\ntarget.dead=tcp://127.0.0.1:1\ntarget.dead.access=public\n", home.toString());
+
+        System.out.println("1. 配置");
+        ok("未知键 / 外网目标 / 缺少 access / 超过 360 分钟 都拒绝启动", bad("prot=1") && bad("target.a=tcp://8.8.8.8:53\ntarget.a.access=public") && bad("target.a=tcp://127.0.0.1:53") && bad("session.maxMinutes=361"));
+
+        System.out.println("2. 授权名单、配对、会话时长（管理端握手，不含终端与文件）");
+        Audit audit = new Audit(home.resolve("audit.log"));
+        Access acc = new Access(cfg, audit);
+        Handshake.Resumes res = new Handshake.Resumes(true);
+        ServerSocketChannel as = ServerSocketChannel.open().bind(new InetSocketAddress(lo, 0));
+        int ap = ((InetSocketAddress) as.getLocalAddress()).getPort();
+        List<Handshake.Accepted> live = java.util.Collections.synchronizedList(new ArrayList<>());
+        String[] ip = {"10.0.0.1"};
+        Thread.ofPlatform().daemon(true).start(() -> { while (true) try { SocketChannel c = as.accept(); Link l = new Link(c, ip[0]); Thread.ofVirtual().start(() -> {
+            try {
+                l.in.readNBytes(8);
+                Handshake.Accepted h = Handshake.accept(l, qcc.auth.ssl.QsslStream.readOuter(l.in, 65537), A, acc, res);
+                live.add(h);
+                h.conn().run((s, q) -> { s.interactive(); s.opened("ok", true); byte[] b; while ((b = s.read()) != null) s.write(b); s.eof(); }, h.onClosed());
+            } catch (IOException ignored) { } }); } catch (IOException e) { return; } });
+        ok("没有公钥文件时全部拒绝", code(() -> adminLogin(ap, A, O, 0)) == 4 && code(() -> adminLogin(ap, A, null, 0)) == 4);
+        Path upk = home.resolve("wang.dsapublic"), kd = home.resolve("authorized");
+        Files.writeString(upk, "# Qcc_term\nname=wang\naddress=" + O.addr() + "\nkey=" + qcc.auth.ssl.QsslCrypto.b64(O.pk()) + "\n");
+        ok("放入公钥文件", new Access(cfg, null).add(upk).addr().equals(O.addr()) && Files.exists(kd.resolve("wang.dsapublic")));
+        Path b1 = home.resolve("bad.dsapublic");
+        Files.writeString(b1, "name=x\naddress=" + X.addr() + "\nkey=" + qcc.auth.ssl.QsslCrypto.b64(O.pk()) + "\n");
+        ok("地址与公钥不符的文件被拒绝", code(() -> { try { new Access(cfg, null).add(b1); } catch (IllegalArgumentException e) { throw new Err(99, ""); } }) == 99);
+        String xk = "address=" + X.addr() + "\nkey=" + qcc.auth.ssl.QsslCrypto.b64(X.pk()) + "\n";
+        Files.writeString(kd.resolve("x.dsapublic"), "user=root\n" + xk);
+        ok("写错字段名的文件只忽略它自己", code(() -> adminLogin(ap, A, X, 0)) == 4 && code(() -> adminLogin(ap, A, O, 0)) == 0);
+        Files.writeString(kd.resolve("x.dsapublic"), "expires=2020-01-01\n" + xk);
+        ok("过期的公钥被拒绝", code(() -> adminLogin(ap, A, X, 0)) == 4);
+        Files.writeString(kd.resolve("x.dsapublic"), "expires=2099-01-01\nusers=ops\n" + xk);
+        ok("多个维护者，各自的 Linux 用户", adminLogin(ap, A, X, 0).session.info.get("users").equals(List.of("ops")));
+        Files.setPosixFilePermissions(kd.resolve("x.dsapublic"), java.nio.file.attribute.PosixFilePermissions.fromString("rw-rw-r--"));
+        ok("别人可写的公钥文件不加载", code(() -> adminLogin(ap, A, X, 0)) == 4);
+        cfg.authKeys = "x.dsapublic";
+        ok("只加载指定的文件", new Access(cfg, null).list().isEmpty());
+        cfg.authKeys = "";
+        Files.delete(kd.resolve("x.dsapublic"));
+        GwClient c = adminLogin(ap, A, O, 30);
+        ok("会话按客户端要求 30 分钟", mins(c) == 30);
+        ok("要求 300 分钟时按服务器上限 90", mins(adminLogin(ap, A, O, 300)) == 90);
+        ok("对方身份不符时客户端拒绝", code(() -> GwClient.login(GwClient.dial("127.0.0.1", ap, null), N.addr(), O, 0, "t")) == Err.UNKNOWN_ID);
+
+        System.out.println("3. 断线恢复");
+        Handshake.Session old = c.session;
+        c.conn().link.close();
+        GwClient r = GwClient.resume(GwClient.dial("127.0.0.1", ap, null), old);
+        ok("不用私钥恢复；到期时间不延长", r.session.info.get("expiresAt").equals(old.info.get("expiresAt")));
+        ok("旧凭证作废", code(() -> GwClient.resume(GwClient.dial("127.0.0.1", ap, null), old)) == Err.RESUME_INVALID);
+
+        System.out.println("4. 网站转发");
+        Thread.ofPlatform().daemon(true).start(() -> { try { new NetServer(cfg, N, A.addr(), home.resolve("none.sock")).run(); } catch (IOException e) { e.printStackTrace(); } });
+        Thread.sleep(500);
+        GwClient n = nodeLogin(port, N, null), nk = nodeLogin(port, N, O);
+        String o = http(n, "GET /a?b=1 HTTP/1.1\nHost: x.com\nX-Forwarded-For: 9.9.9.9\nX_Real_IP: 8.8.8.8\nX-QCC-Address: Qfake\nForwarded: for=7.7.7.7\nCF-Connecting-IP: 6.6.6.6\nCookie: k=v\n\n");
+        ok("写入真实来源 IP，删除伪造的来源头", o.contains("X-Forwarded-For: 127.0.0.1") && o.contains("X-Real-IP: 127.0.0.1") && o.contains("Cookie: k=v") && !o.matches("(?s).*(9\\.9\\.9|8\\.8\\.8|7\\.7\\.7|6\\.6\\.6|Qfake).*"));
+        ok("匿名不带 X-QCC-Address；登录后带真实地址", !o.contains("X-QCC-Address") && http(nk, "GET / HTTP/1.1\nHost: x\nX-QCC-Address: Qfake\n\n").contains("X-QCC-Address: " + O.addr() + "\r\n"));
+        ok("分块正文", http(n, "POST / HTTP/1.1\nHost: x\nTransfer-Encoding: chunked\n\n5;ext=1\nhello\n0\n\n").endsWith("5\r\nhello\r\n0\r\n\r\n"));
+        seen.clear();
+        http(n, "POST / HTTP/1.1\nHost: x\nContent-Length: 2\n\nhiGET /admin HTTP/1.1\nHost: x\n\n");
+        ok("夹带的第二个请求不会到达应用", seen.size() == 1 && seen.get(0).endsWith("\r\n\r\nhi"));
+        int bad = 0;
+        for (String q : List.of("GET / HTTP/1.1\nHost: x\nContent-Length: 1\nTransfer-Encoding: chunked\n\n", "GET / HTTP/1.1\nHost: x\nContent-Length: 1\nContent-Length: 2\n\n", "GET / HTTP/1.1\nHost : x\n\n",
+                "GET / HTTP/1.1\nHost: x\nTransfer-Encoding: xchunked\n\n", "GET / HTTP/1.1\nHost: x\nHost: y\n\n", "CONNECT / HTTP/1.1\nHost: x\n\n", "GET / HTTP/1.1\nHost: x\n X: folded\n\n",
+                "GET / HTTP/1.1\nHost: x\nConnection: content-length\nContent-Length: 3\n\nabc")) if (code(() -> http(n, q)) == Err.BAD_MESSAGE) bad++; else System.out.println("    未拒绝：" + q);
+        ok("含糊的请求全部拒绝（" + bad + "/8）", bad == 8);
+        Stream ws = n.target("http", "web");
+        ws.write("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".getBytes());
+        until(ws, "\r\n\r\n");
+        ws.write("ping-frame".getBytes());
+        ok("WebSocket 升级后双向通信", until(ws, "ping-frame").contains("ping-frame"));
+
+        System.out.println("5. 端口转发与多路");
+        ok("匿名不能访问受限目标；不存在的目标回答相同", code(() -> n.target("tcp", "db")) == 12 && code(() -> n.target("tcp", "nope")) == 12);
+        ok("应用没启动返回 17", code(() -> n.target("tcp", "dead")) == 17);
+        ok("nodeId 上不能打开终端；未知字段返回 5", code(() -> n.shell("root", 80, 24)) == Err.BAD_MESSAGE && code(() -> n.conn().open(Map.of("kind", "shell"))) == 12);
+        byte[] big = new byte[50 << 20];
+        new Random(1).nextBytes(big);
+        Stream t = nk.target("tcp", "db");
+        long t0 = System.nanoTime();
+        Thread w = Thread.ofPlatform().start(() -> { try { t.write(big); t.eof(); } catch (IOException e) { e.printStackTrace(); } });
+        boolean same = Arrays.equals(big, GwClient.all(t));
+        w.join();
+        ok("50 MB 往返一致（" + (long) (50e9 / (System.nanoTime() - t0)) + " MB/s 双向）", same);
+        int slow = relay(port, 100);
+        GwClient far = nodeLogin(slow, N, O);
+        byte[] part = Arrays.copyOf(big, 20 << 20);
+        Stream ft = far.target("tcp", "db");
+        long f0 = System.nanoTime();
+        Thread fw = Thread.ofPlatform().start(() -> { try { ft.write(part); ft.eof(); } catch (IOException e) { e.printStackTrace(); } });
+        boolean fs = Arrays.equals(part, GwClient.all(ft));
+        fw.join();
+        double rate = 20.97e9 / (System.nanoTime() - f0);
+        ok(String.format("往返延迟 200 ms 时 20 MB 往返 %.1f MB/s（固定 256 KiB 窗口时最多 1.3）", rate), fs && rate > 3);
+        far.close();
+        Stream bulk = r.conn().open(Map.of("kind", "x"));
+        Stream key = r.conn().open(Map.of("kind", "x"), true);
+        Thread up = Thread.ofPlatform().daemon(true).start(() -> { try { while (true) bulk.write(big); } catch (IOException ignored) { } });
+        Thread.ofPlatform().daemon(true).start(() -> { try { while (bulk.read() != null) { } } catch (IOException ignored) { } });
+        Thread.sleep(500);
+        long[] ms = new long[50];
+        for (int i = 0; i < ms.length; i++) { long x = System.nanoTime(); key.write(("k" + i + "z").getBytes()); until(key, "k" + i + "z"); ms[i] = (System.nanoTime() - x) / 1000; }
+        Arrays.sort(ms);
+        ok("大流量时按键回显中位 " + ms[25] + " µs，最大 " + ms[49] + " µs", up.isAlive() && ms[25] < 100_000);
+
+        System.out.println("6. 撤销与防护");
+        ok("按名称删除公钥", new Access(cfg, null).remove("wang") != null);
+        Thread.sleep(20);
+        ok("复查判定失效；不能再登录", !acc.still(live.get(0).who()) && !acc.allowed(O.addr(), "root") && code(() -> adminLogin(ap, A, O, 0)) == 4);
+        r.conn().link.close();
+        Thread.sleep(100);
+        ok("撤销后不能恢复", code(() -> GwClient.resume(GwClient.dial("127.0.0.1", ap, null), r.session)) == Err.RESUME_INVALID);
+        ip[0] = "127.0.0.1";
+        boolean probe = true;
+        for (int i = 0; i < 8; i++) probe &= GwClient.probe("127.0.0.1", ap, A.addr());
+        ok("本机连续自检 8 次不会被封锁", probe);
+        ip[0] = "10.0.0.9";
+        for (int i = 0; i < 5; i++) code(() -> adminLogin(ap, A, X, 0));
+        ok("5 次失败后封锁该来源", code(() -> adminLogin(ap, A, X, 0)) == Err.LIMIT);
+        List<Socket> idle = new ArrayList<>();
+        for (int i = 0; i < 12; i++) idle.add(new Socket(lo, port));
+        int closed = 0;
+        for (Socket k : idle) { k.setSoTimeout(300); try { if (k.getInputStream().read() < 0) closed++; } catch (java.net.SocketTimeoutException ignored) { } }
+        ok("同一来源未完成的握手最多 8 个", closed == 4);
+
+        System.out.println("7. 发布签名");
+        Path rk = home.resolve("release.key"), pkg = home.resolve("qcc_gateway-x64.tar.gz");
+        Files.write(pkg, new byte[5000]);
+        String ra = qcc.gateway.Release.keygen(rk, "long password 1".toCharArray());
+        ok("密码错误打不开密钥文件", code(() -> { try { qcc.gateway.Release.open(rk, "x".toCharArray()); } catch (IllegalArgumentException e) { throw new Err(99, ""); } }) == 99);
+        byte[] sf = Files.readAllBytes(qcc.gateway.Release.sign(qcc.gateway.Release.open(rk, "long password 1".toCharArray()), pkg));
+        ok("签名有效", qcc.gateway.Release.verifySig(sf, ra).file().equals("qcc_gateway-x64.tar.gz"));
+        ok("改动版本号、或由别人签名，都不接受", refused(new String(sf).replace("\"version\":\"0.", "\"version\":\"9.").getBytes(), ra) && refused(sf, X.addr()) && refused(sf, ""));
+        if (a.length > 0) Files.copy(home.resolve("qcc_gateway-x64.tar.gz.sig"), Path.of(a[0]), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        if (a.length > 0) Files.writeString(Path.of(a[0] + ".addr"), ra);
+
+        System.out.println("8. 审计");
+        Path log = home.resolve("audit.log"), cp = home.resolve("tamper.log");
+        ok("哈希链完整", Audit.verify(log) == 0);
+        List<String> ls = new ArrayList<>(Files.readAllLines(log));
+        ls.set(3, ls.get(3).replaceFirst("10\\.0", "10.9"));
+        Files.write(cp, ls);
+        ok("改动第 4 行能被发现", Audit.verify(cp) == 5);
+        System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：双进程启动、终端、文件管理）");
+        System.exit(fail == 0 ? 0 : 1);
+    }
+
+    /** 模拟远距离线路：每个方向延迟 ms 毫秒，不限带宽。 */
+    static int relay(int to, int ms) throws IOException {
+        ServerSocket ss = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+        Thread.ofPlatform().daemon(true).start(() -> { while (true) try { Socket x = ss.accept(), y = new Socket("127.0.0.1", to); x.setTcpNoDelay(true); y.setTcpNoDelay(true); late(x, y, ms); late(y, x, ms); } catch (IOException e) { return; } });
+        return ss.getLocalPort();
+    }
+    record Late(long at, byte[] b) {}
+    static void late(Socket from, Socket to, int ms) {
+        var q = new java.util.concurrent.LinkedBlockingQueue<Late>();
+        Thread.ofPlatform().daemon(true).start(() -> { try { byte[] b = new byte[65536]; int n; while ((n = from.getInputStream().read(b)) >= 0) q.add(new Late(System.nanoTime() + ms * 1_000_000L, Arrays.copyOf(b, n))); } catch (IOException ignored) { } });
+        Thread.ofPlatform().daemon(true).start(() -> { try { while (true) { Late l = q.take(); long w = l.at - System.nanoTime(); if (w > 0) Thread.sleep(w / 1_000_000, (int) (w % 1_000_000)); to.getOutputStream().write(l.b); } } catch (IOException | InterruptedException ignored) { } });
+    }
+
+    static boolean refused(byte[] sig, String addr) { try { qcc.gateway.Release.verifySig(sig, addr); return false; } catch (IllegalArgumentException e) { return true; } }
+    static boolean bad(String conf) { try { GatewayConfig.parse(conf, "/tmp"); return false; } catch (IllegalArgumentException e) { return true; } catch (IOException e) { return false; } }
+    static long mins(GwClient c) { return Math.round(((Long) c.session.info.get("expiresAt") - System.currentTimeMillis()) / 60_000.0); }
+    static GwClient adminLogin(int port, Handshake.Identity srv, Handshake.Identity me, int ttl) throws Exception { return GwClient.login(GwClient.dial("127.0.0.1", port, null), srv.addr(), me, ttl, "selftest"); }
+    static GwClient nodeLogin(int port, Handshake.Identity srv, Handshake.Identity me) throws Exception { return adminLogin(port, srv, me, 0); }
+}

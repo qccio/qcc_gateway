@@ -1,0 +1,159 @@
+package qcc.gateway.net;
+
+import qcc.auth.ssl.QsslStream;
+import qcc.gateway.GatewayConfig;
+import qcc.gateway.GatewayConfig.Target;
+import qcc.gateway.Log;
+import qcc.gateway.link.Err;
+import qcc.gateway.link.Handshake;
+import qcc.gateway.link.Link;
+import qcc.gateway.link.Stream;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.StandardProtocolFamily;
+import java.net.StandardSocketOptions;
+import java.net.UnixDomainSocketAddress;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * 网络进程：唯一监听公网的部分，以低权限用户运行，只持有 nodeId 私钥。
+ *   nodeId  → 本进程完成握手，按目标名转发到本机应用；
+ *   adminId → 原样把密文转给管理进程（本进程看不到内容，也冒充不了 adminId）。
+ */
+public final class NetServer implements Handshake.Auth {
+    private static final Log log = new Log("网络");
+    private static final int PENDING_PER_IP = 8, ADMIN_TOTAL = 64, ADMIN_PER_IP = 16;
+    private final GatewayConfig cfg;
+    private final Handshake.Identity me;
+    private final String adminId;
+    private final Path adminSock;
+    private final Handshake.Resumes resumes;
+    private final Map<String, Integer> pending = new ConcurrentHashMap<>(), admins = new ConcurrentHashMap<>();
+    private final AtomicInteger all = new AtomicInteger(), nodes = new AtomicInteger(), adminCount = new AtomicInteger();
+    private final Map<Handshake.Accepted, Boolean> live = new ConcurrentHashMap<>();
+
+    public NetServer(GatewayConfig cfg, Handshake.Identity me, String adminId, Path adminSock) {
+        this.cfg = cfg; this.me = me; this.adminId = adminId; this.adminSock = adminSock;
+        this.resumes = new Handshake.Resumes(cfg.sessionResume);
+    }
+
+    /** 阻塞。 */
+    public void run() throws IOException {
+        ServerSocketChannel srv = ServerSocketChannel.open();
+        srv.setOption(StandardSocketOptions.SO_REUSEADDR, true);
+        srv.bind(new InetSocketAddress(cfg.bind, cfg.port), 512);
+        log.info("监听 " + cfg.bind + ":" + cfg.port + "，转发目标：" + (cfg.targets.isEmpty() ? "无" : String.join(", ", cfg.targets.keySet())));
+        Thread.ofPlatform().daemon(true).name("expire").start(this::expire);
+        while (true) {
+            SocketChannel c;
+            try { c = srv.accept(); }
+            catch (IOException e) { log.warn("接受连接失败：" + e.getMessage()); try { Thread.sleep(200); } catch (InterruptedException x) { return; } continue; }
+            Thread.ofVirtual().start(() -> serve(c));
+        }
+    }
+
+    private static boolean take(Map<String, Integer> m, String k, int max) {
+        boolean[] ok = {false};
+        m.compute(k, (x, n) -> { int v = n == null ? 0 : n; if (v < max) { ok[0] = true; v++; } return v == 0 ? null : v; });
+        return ok[0];
+    }
+    private static void give(Map<String, Integer> m, String k) { m.computeIfPresent(k, (x, n) -> n <= 1 ? null : n - 1); }
+
+    private void serve(SocketChannel c) {
+        String key = null;
+        boolean held = false;
+        all.incrementAndGet();
+        Link l = null;
+        try {
+            c.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            InetAddress a = ((InetSocketAddress) c.getRemoteAddress()).getAddress();
+            String ip = a.getHostAddress();
+            if (ip.indexOf('%') > 0) ip = ip.substring(0, ip.indexOf('%'));
+            key = Link.ipKey(ip);
+            l = new Link(c, ip);
+            if (all.get() > cfg.maxConnections + 2 * ADMIN_TOTAL || !(held = take(pending, key, PENDING_PER_IP))) { l.close(); return; }
+            var dl = l.deadline(10_000);
+            byte[] pre = l.in.readNBytes(QsslStream.PREFACE.length);
+            if (!java.util.Arrays.equals(pre, QsslStream.PREFACE)) { l.close(); return; }
+            QsslStream.Outer first = QsslStream.readOuter(l.in, 1 + 64 * 1024);
+            dl.cancel(false);
+            String id;
+            try { id = Handshake.helloId(first); } catch (Err e) { Handshake.refuse(l, e); return; }
+            if (id.equals(adminId)) {
+                give(pending, key); held = false;
+                admin(l, first, key);
+            } else if (id.equals(me.addr())) {
+                if (nodes.incrementAndGet() > cfg.maxConnections) { nodes.decrementAndGet(); Handshake.refuse(l, new Err(Err.OVERLOADED, "节点繁忙", 5_000)); return; }
+                try {
+                    Handshake.Accepted ac = Handshake.accept(l, first, me, this, resumes);
+                    give(pending, key); held = false;
+                    live.put(ac, true);
+                    ac.conn().run((s, req) -> open(s, req, ac.who()), () -> { live.remove(ac); ac.onClosed().run(); });
+                } finally { nodes.decrementAndGet(); }
+            } else Handshake.refuse(l, new Err(Err.UNKNOWN_ID, "不认识的身份"));
+        } catch (IOException | RuntimeException e) {
+            if (l != null) l.close(); else try { c.close(); } catch (IOException ignored) { }
+        } finally {
+            if (held) give(pending, key);
+            all.decrementAndGet();
+        }
+    }
+
+    /** 转给管理进程：先写来源 IP 与已读到的第一帧，之后双向原样转发。 */
+    private void admin(Link l, QsslStream.Outer first, String key) throws IOException {
+        if (!take(admins, key, ADMIN_PER_IP)) { Handshake.refuse(l, new Err(Err.LIMIT, "管理连接过多")); return; }
+        try {
+            if (adminCount.incrementAndGet() > ADMIN_TOTAL) { Handshake.refuse(l, new Err(Err.LIMIT, "管理连接过多")); return; }
+            try (SocketChannel u = SocketChannel.open(StandardProtocolFamily.UNIX)) {
+                u.connect(UnixDomainSocketAddress.of(adminSock));
+                Link a = new Link(u, l.ip);
+                new java.io.DataOutputStream(a.out).writeUTF(l.ip);
+                a.out.write(QsslStream.outer(first.type(), first.body()));
+                Thread.ofVirtual().start(() -> { splice(l, a); a.close(); l.close(); });
+                splice(a, l);
+            } finally { l.close(); }
+        } finally { adminCount.decrementAndGet(); give(admins, key); }
+    }
+
+    private static void splice(Link from, Link to) {
+        byte[] b = new byte[32 * 1024];
+        int n;
+        try { while ((n = from.in.read(b)) >= 0) to.out.write(b, 0, n); } catch (IOException ignored) { }
+    }
+
+    private void open(Stream s, Map<String, Object> req, Handshake.Principal p) throws Exception {
+        Stream.only(req, Set.of("kind", "target"));
+        Target t = req.get("target") instanceof String n ? cfg.targets.get(n) : null;
+        // 目标不存在、类型不符、没有权限：对外回答相同
+        if (t == null || !(t.http() ? "http" : "tcp").equals(req.get("kind")) || !(t.access().isEmpty() || (p.addr() != null && t.access().contains(p.addr()))))
+            throw new Err(Err.TARGET_NOT_ALLOWED, "目标不存在或不允许");
+        if (t.http()) Forward.http(s, t, p.ip(), p.addr(), cfg.forwardedProto); else Forward.tcp(s, t);
+    }
+
+    // ═══ 认证：匿名只能访问公开目标 ═══════════════════════════════════
+
+    @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) {
+        boolean ok = cfg.targets.values().stream().anyMatch(t -> t.access().isEmpty() || (addr != null && t.access().contains(addr)));
+        if (!ok) return null;
+        long min = Math.min(cfg.sessionMaxMinutes, ttl > 0 ? ttl : cfg.sessionMaxMinutes);
+        return new Handshake.Principal(addr, "", List.of(), device, ip, System.currentTimeMillis() + min * 60_000);
+    }
+
+    @Override public boolean still(Handshake.Principal p) { return System.currentTimeMillis() < p.expiresAt(); }
+
+    private void expire() {
+        while (true) try {
+            Thread.sleep(15_000);
+            for (Handshake.Accepted a : live.keySet()) if (!still(a.who())) a.conn().goaway(8, "会话到期，请重新登录");
+        } catch (InterruptedException e) { return; } catch (RuntimeException e) { log.warn("到期检查出错：" + e); }
+    }
+}
