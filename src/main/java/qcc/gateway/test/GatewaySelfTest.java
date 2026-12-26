@@ -236,11 +236,67 @@ public final class GatewaySelfTest {
 
         System.out.println("9. 安全邮件（模拟发信）");
         mail(Files.createTempDirectory(home, "mail"));
+
+        System.out.println("10. 网关设置（真实管理端，经 Unix 套接字）");
+        manage(Files.createTempDirectory(home, "mg"));
         System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
     }
 
     static void until(java.util.function.BooleanSupplier c) throws InterruptedException { for (int i = 0; i < 200 && !c.getAsBoolean(); i++) Thread.sleep(50); }
+
+    static void manage(Path h) throws Exception {
+        int port;
+        try (var t = new ServerSocket(0)) { port = t.getLocalPort(); }
+        GatewayConfig cfg = GatewayConfig.parse("bind=127.0.0.1\nport=" + port + "\n", h.toString());
+        Handshake.Identity adm = GwClient.identity(MlDsa87.generate()), w = GwClient.identity(MlDsa87.generate()), ops = GwClient.identity(MlDsa87.generate());
+        Files.createDirectories(h.resolve("authorized"));
+        for (var x : List.of(w, ops)) {
+            Path f = h.resolve((x == w ? "wang" : "ops") + ".dsapublic");
+            Files.writeString(f, "name=" + (x == w ? "wang" : "ops") + "\naddress=" + x.addr() + "\nkey=" + qcc.auth.ssl.QsslCrypto.b64(x.pk()) + "\n" + (x == w ? "" : "users=nobody\n"));
+            new Access(cfg, null).add(f);
+        }
+        Audit audit = new Audit(h.resolve("audit.log"));
+        qcc.gateway.admin.AdminServer srv = new qcc.gateway.admin.AdminServer(cfg, adm, new Access(cfg, audit), audit);
+        List<String> out = java.util.Collections.synchronizedList(new ArrayList<>());
+        srv.manage.opener = x -> new qcc.gateway.Notifier.Sender() {
+            @Override public List<String> send(List<String> to, String subject, String body) { out.add(String.join(",", to) + "|" + subject + "|" + body); return List.of(); }
+            @Override public void keep() { }
+        };
+        Path sock = h.resolve("s");
+        srv.start(sock);
+        var net = new NetServer(cfg, GwClient.identity(MlDsa87.generate()), adm.addr(), sock);
+        Thread.ofPlatform().daemon(true).start(() -> { try { net.run(); } catch (Exception e) { e.printStackTrace(); } });
+        Thread.sleep(300);
+        java.util.function.Function<Handshake.Identity, GwClient> in = who -> {
+            try { return GwClient.login(GwClient.dial("127.0.0.1", cfg.port, null), adm.addr(), who, 30, "t");
+            } catch (Exception e) { throw new RuntimeException(e); }
+        };
+        GwClient c = in.apply(w), o = in.apply(ops);
+        Map<String, Object> v = c.manage("overview");
+        ok("概览", v.get("version").equals(qcc.gateway.Release.VERSION) && (Long) v.get("memTotalMb") > 0 && (Long) v.get("diskTotalMb") > 0 && Boolean.TRUE.equals(v.get("auditOk")) && v.get("ports") instanceof List<?>);
+        ok("不能使用 root 的证书看不到设置", code(() -> o.manage("overview")) == Err.PERMISSION);
+        ok("没有配置邮件时不能修改", code(() -> c.manage("mail.set", "{\"to\":\"a@b.co\",\"name\":\"x\",\"zone\":\"\"}", w, adm.addr())) == Err.IO);
+        qcc.gateway.Notifier.save(h, "gw@qccio.com", "a@b.co", "机器");
+        String args = "{\"to\":\"new@b.co\",\"name\":\"r1\",\"zone\":\"UTC+07:00\"}";
+        ok("签名不对不能修改", code(() -> c.manage("mail.set", args, new Handshake.Identity(w.addr(), w.pk(), m -> { m[20] ^= 1; return w.signer().apply(m); }), adm.addr())) == Err.PERMISSION
+                && code(() -> c.manage("mail.set", args, ops, adm.addr())) == Err.PERMISSION && qcc.gateway.Notifier.settings(h).to().equals(List.of("a@b.co")));
+        c.manage("mail.set", args, w, adm.addr());
+        ok("修改收件人，并通知原收件人", qcc.gateway.Notifier.settings(h).to().equals(List.of("new@b.co")) && qcc.gateway.Notifier.settings(h).zone().getId().equals("UTC+07:00") && out.size() == 1 && out.get(0).startsWith("a@b.co|") && out.get(0).contains("127.0.0.1"));
+        ok("无效的收件人、时区、多余的项", code(() -> c.manage("mail.set", "{\"to\":\"x\\nfrom=evil@b.co\",\"name\":\"r\",\"zone\":\"\"}", w, adm.addr())) == Err.IO && code(() -> c.manage("mail.set", "{\"to\":\"a@b.co\",\"name\":\"r\",\"zone\":\"Mars\"}", w, adm.addr())) == Err.IO
+                && code(() -> c.manage("mail.test", "{\"x\":1}", w, adm.addr())) != 0 && qcc.gateway.Notifier.settings(h).to().equals(List.of("new@b.co")));
+        c.manage("mail.test", "{}", w, adm.addr());
+        ok("测试邮件", out.size() == 2 && out.get(1).contains("测试邮件"));
+        ok("安全事件列表", String.valueOf(c.manage("events").get("events")).contains("config.denied") && !String.valueOf(c.manage("events").get("events")).contains("prev"));
+        c.manage("mail.off", "{}", w, adm.addr());
+        ok("停用前通知收件人", qcc.gateway.Notifier.settings(h) == null && out.size() == 3 && out.get(2).startsWith("new@b.co|"));
+        ok("未知操作", code(() -> c.manage("mail.steal")) == Err.TARGET_NOT_ALLOWED);
+        var ps = qcc.gateway.admin.Inspect.ports();
+        try (var t = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+            ok("端口与程序对应", qcc.gateway.admin.Inspect.ports().stream().anyMatch(p -> p.port() == t.getLocalPort() && p.scope().equals("local") && p.pid() == ProcessHandle.current().pid() && p.program().startsWith("qcc.gateway")));
+        }
+        srv.stop();
+    }
 
     static void mail(Path h) throws Exception {
         List<String> out = java.util.Collections.synchronizedList(new ArrayList<>());

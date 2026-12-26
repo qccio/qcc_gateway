@@ -69,6 +69,26 @@ public final class GwClient implements AutoCloseable {
 
     public Conn conn() { return session.conn; }
 
+    // ═══ 网关设置 ═════════════════════════════════════════════════
+
+    public Map<String, Object> manage(String op) throws IOException {
+        Stream s = conn().open(Stream.map("kind", "manage", "op", op));
+        s.eof();
+        return StrictJson.parseObject(all(s));
+    }
+
+    /** 修改：需要私钥再签名一次。 */
+    public Map<String, Object> manage(String op, String args, Handshake.Identity me, String adminId) throws IOException {
+        Map<String, Object> q = Stream.map("kind", "manage", "op", op, "args", args);
+        Stream s = conn().open(q);
+        String nonce = StrictJson.str(Conn.info(s), "nonce");
+        s.sendCtrl("pk", qcc.auth.ssl.QsslCrypto.b64(me.pk()), "sig", qcc.auth.ssl.QsslCrypto.b64(me.signer().apply(qcc.gateway.admin.Manage.text(adminId, me.addr(), op, args, nonce))));
+        Map<String, Object> r = s.ctrl(120_000);
+        s.eof();
+        if (r == null) throw new IOException("没有得到结果");
+        return r;
+    }
+
     // ═══ 文件 ═════════════════════════════════════════════════════
 
     private Stream file(String user, String op, String path, Object... more) throws IOException {

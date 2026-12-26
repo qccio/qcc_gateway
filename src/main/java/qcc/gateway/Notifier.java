@@ -39,9 +39,9 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Notifier {
     private static final Log log = new Log("邮件");
-    private static final Set<String> NOW = Set.of("login.ok", "login.resume", "keys.changed", "revoked", "start", "audit.broken"), LATER = Set.of("login.fail", "login.blocked", "net.exit");
+    private static final Set<String> NOW = Set.of("login.ok", "login.resume", "keys.changed", "config", "config.denied", "revoked", "start", "audit.broken"), LATER = Set.of("login.fail", "login.blocked", "net.exit");
     /** 主题按这个顺序取最重要的一项。 */
-    private static final List<String> RANK = List.of("login.ok", "login.resume", "keys.changed", "audit.broken", "revoked", "start");
+    private static final List<String> RANK = List.of("login.ok", "login.resume", "keys.changed", "config", "config.denied", "audit.broken", "revoked", "start");
     private static final int MAX = 500;
 
     /** from = 授权的发件邮箱；to = 收件人；name = 邮件里显示的服务器名称；zone = 时间的时区。其余键（chainId chainNodes tag）交给 qccmailclient。 */
@@ -106,10 +106,16 @@ public final class Notifier {
     }
 
     /** 写入 from / to / name，保留其他已有的项。 */
-    public static void save(Path home, String from, String to, String name) throws IOException {
+    public static void save(Path home, String from, String to, String name) throws IOException { save(home, from, to, name, ""); }
+
+    /** zone 空 = 保留原来的。先全部核对再写入。 */
+    public static void save(Path home, String from, String to, String name, String zone) throws IOException {
         Path f = home.resolve("mail.properties");
-        Map<String, String> m = new LinkedHashMap<>(Map.of());
+        to = recipients(to);
+        name = clean(name, 40);
+        Map<String, String> m = new LinkedHashMap<>();
         m.put("from", from); m.put("to", to); m.put("name", name);
+        if (!zone.isBlank()) { try { ZoneId.of(zone.strip()); } catch (java.time.DateTimeException e) { throw new IllegalArgumentException("时区无效：" + clean(zone, 40)); } m.put("zone", zone.strip()); }
         if (Files.exists(f)) {
             Properties p = new Properties();
             p.load(new StringReader(Files.readString(f)));
@@ -118,6 +124,13 @@ public final class Notifier {
         StringBuilder b = new StringBuilder("# 安全事件邮件。修改后自动生效。可选：zone=Asia/Bangkok（邮件里的时区）\n");
         m.forEach((k, v) -> b.append(k).append('=').append(v.replace("\\", "\\\\")).append('\n'));
         write(f, b.toString());
+    }
+
+    /** 核对收件人，返回规范写法。 */
+    static String recipients(String to) {
+        List<String> l = GatewayConfig.split(to);
+        if (l.isEmpty() || l.size() > 10 || l.stream().anyMatch(t -> t.length() > 200 || !t.matches("[^@\\s\\\\]+@[^@\\s\\\\]+\\.[^@\\s\\\\]+"))) throw new IllegalArgumentException("收件人不是有效的邮箱地址（最多 10 个，用逗号分隔）");
+        return String.join(",", l);
     }
 
     public static String hostname() {
@@ -241,6 +254,12 @@ public final class Notifier {
         try { write(home.resolve("mail.state"), Json.write(Stream.map("ok", ok, "at", System.currentTimeMillis(), "msg", msg, "pending", (long) pending.size()))); } catch (IOException ignored) { }
     }
 
+    /** 最近一次发送的结果 {ok, at, msg, pending}；没有发送过返回 null。 */
+    public static Map<String, Object> state(Path home) throws IOException {
+        Path f = home.resolve("mail.state");
+        return Files.exists(f) ? StrictJson.parseObject(Files.readAllBytes(f)) : null;
+    }
+
     /** qccgw status 里的一行。 */
     public static String status(Path home) {
         try {
@@ -264,6 +283,7 @@ public final class Notifier {
     private static String title(String ev) {
         return switch (ev) {
             case "login.ok" -> "登录成功"; case "login.resume" -> "会话换了来源 IP"; case "keys.changed" -> "登录证书名单有变化"; case "revoked" -> "授权已撤销，连接已断开";
+            case "config" -> "网关设置被修改"; case "config.denied" -> "有人试图修改网关设置，签名无效";
             case "start" -> "网关启动（服务器重启、升级或异常恢复）"; case "audit.broken" -> "审计日志不完整，可能被改动过";
             case "net.exit" -> "网络进程异常退出，已自动重启"; default -> "登录失败";
         };
@@ -294,10 +314,10 @@ public final class Notifier {
             if (!ip.isEmpty()) b.append("  来源 IP：").append(ip).append('\n');
             if (m.get("device") != null) b.append("  设备：").append(clean(m.get("device"), 60)).append("（由客户端自己填写）\n");
             if (ev.startsWith("login.") && m.get("minutes") != null) b.append("  会话：").append(m.get("minutes")).append(" 分钟\n");
-            for (String k : List.of("added", "removed", "changed")) if (!clean(m.get(k), 400).isEmpty())
-                b.append(k.equals("added") ? "  新增：" : k.equals("removed") ? "  删除：" : "  修改：").append(clean(m.get(k), 400)).append('\n');
+            for (String k : List.of("added", "removed", "changed", "detail")) if (!clean(m.get(k), 400).isEmpty())
+                b.append(k.equals("added") ? "  新增：" : k.equals("removed") ? "  删除：" : k.equals("detail") ? "  内容：" : "  修改：").append(clean(m.get(k), 400)).append('\n');
             b.append("  审计序号：").append(String.join("、", new LinkedHashSet<>(x.stream().map(y -> "#" + y.get("n")).toList()))).append('\n');
-            advise |= ev.equals("login.ok") || ev.equals("login.resume") || ev.equals("keys.changed");
+            advise |= ev.equals("login.ok") || ev.equals("login.resume") || ev.equals("keys.changed") || ev.startsWith("config");
             if (subject == null) subject = switch (ev) {
                 case "login.ok" -> "登录成功：" + who + " 来自 " + ip;
                 case "login.resume" -> "会话换了来源 IP：" + who + " 来自 " + ip;
@@ -335,17 +355,15 @@ public final class Notifier {
                 String to = line(c.readLine("通报发送到（多个用逗号分隔）%s：", old == null ? "" : "[" + String.join(",", old.to) + "]"));
                 if (to.isEmpty() && old != null) to = String.join(",", old.to);
                 String defName = old == null ? hostname() : old.name, name = line(c.readLine("邮件里显示的服务器名称 [%s]：", defName));
-                try { login(home, code, pw, to, name.isEmpty() ? defName : name); }
+                try { login(home, code, pw, to, name.isEmpty() ? defName : name, "", () -> { }); }
                 catch (RuntimeException e) { System.err.println("没有成功：" + e.getMessage()); return 1; }
                 finally { if (pw != null) java.util.Arrays.fill(pw, '\0'); }
                 System.out.println("已授权 " + from + "，正在发送测试邮件…");
-                return test(home, serverId, Notifier::qmail);
+                return cliTest(home, serverId);
             }
-            case "test" -> { return test(home, serverId, Notifier::qmail); }
+            case "test" -> { return cliTest(home, serverId); }
             case "logout" -> {
-                Settings s = settings(home);
-                Files.deleteIfExists(home.resolve("mail.properties"));
-                if (s != null) Qmail.logout(QmailConfig.defaults().from(s.from).vault(s.vault));
+                logout(home);
                 System.out.println("已停用邮件并删除本机会话。请同时在手机 Qmail 的「登录设备」里中断它。");
                 return 0;
             }
@@ -355,26 +373,35 @@ public final class Notifier {
 
     private static String line(String s) { return s == null ? "" : s.strip(); }
 
-    /** 先核对收件人，再使用一次性的授权码；会话封存成功后才写配置。 */
-    static void login(Path home, String code, char[] pw, String to, String name) throws IOException {
-        List<String> l = GatewayConfig.split(to);
-        if (l.isEmpty() || l.stream().anyMatch(t -> !t.matches("[^@\\s\\\\]+@[^@\\s\\\\]+\\.[^@\\s\\\\]+"))) throw new IllegalArgumentException("收件人不是有效的邮箱地址");
+    /** 先核对其他内容，再使用一次性的授权码；会话封存成功后才写配置。before 在替换旧会话之前调用。 */
+    public static void login(Path home, String code, char[] pw, String to, String name, String zone, Runnable before) throws IOException {
+        to = recipients(to);
+        if (!zone.isBlank()) try { ZoneId.of(zone.strip()); } catch (java.time.DateTimeException e) { throw new IllegalArgumentException("时区无效：" + clean(zone, 40)); }
         Path f = home.resolve("mail.properties"), vault = home.resolve("mail").toAbsolutePath().normalize();
         QmailConfig q = Files.exists(f) ? QmailConfig.load(f) : QmailConfig.defaults();
+        before.run();
         String from = Qmail.login(q.from("").vault(vault), code, pw).from();
-        save(home, from, String.join(",", l), clean(name, 40));
+        save(home, from, to, name, zone);
     }
 
-    static int test(Path home, String serverId, Opener o) throws IOException {
-        Settings s;
-        try { s = settings(home); } catch (IllegalArgumentException e) { System.err.println(e.getMessage()); return 1; }
-        if (s == null) { System.err.println("没有配置，请先执行 qccgw mail login"); return 1; }
-        try {
-            List<String> bad = o.open(s).send(s.to, "[" + s.name + "] 测试邮件", "服务器：" + s.name + "\n身份：" + serverId + "\n时间：" + time(System.currentTimeMillis(), s.zone)
-                    + "\n\n邮件配置正常。以后每次登录、登录证书名单变化和网关启动都会立即通报；登录失败每 10 分钟汇总一次。\n");
-            if (!bad.isEmpty()) { System.err.println("这些收件人投递失败：" + String.join("、", bad)); return 1; }
-        } catch (Exception e) { System.err.println("发送失败：" + e.getMessage()); return 1; }
-        System.out.println("测试邮件已发送到 " + String.join("、", s.to));
-        return 0;
+    /** 停用：删除配置与本机会话。 */
+    public static void logout(Path home) throws IOException {
+        Settings s = null;
+        try { s = settings(home); } catch (RuntimeException ignored) { }
+        Files.deleteIfExists(home.resolve("mail.properties"));
+        if (s != null) Qmail.logout(QmailConfig.defaults().from(s.from).vault(s.vault));
+    }
+
+    public static void test(Path home, String serverId, Opener o) throws Exception {
+        Settings s = settings(home);
+        if (s == null) throw new IllegalArgumentException("没有配置，请先授权发件邮箱（qccgw mail login）");
+        List<String> bad = o.open(s).send(s.to, "[" + s.name + "] 测试邮件", "服务器：" + s.name + "\n身份：" + serverId + "\n时间：" + time(System.currentTimeMillis(), s.zone)
+                + "\n\n邮件配置正常。以后每次登录、登录证书名单变化、设置被修改和网关启动都会立即通报；登录失败每 10 分钟汇总一次。\n");
+        if (!bad.isEmpty()) throw new IOException("这些收件人投递失败：" + String.join("、", bad));
+    }
+
+    private static int cliTest(Path home, String serverId) {
+        try { test(home, serverId, Notifier::qmail); System.out.println("测试邮件已发送"); return 0; }
+        catch (Exception e) { System.err.println("没有发送成功：" + e.getMessage()); return 1; }
     }
 }

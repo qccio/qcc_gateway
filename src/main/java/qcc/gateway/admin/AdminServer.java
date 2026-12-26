@@ -35,6 +35,7 @@ public final class AdminServer {
     private final Audit audit;
     private final Shells shells;
     private final FileOps files;
+    public final Manage manage;
     private final Handshake.Resumes resumes;
     private final Map<Handshake.Accepted, Boolean> live = new ConcurrentHashMap<>();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> { Thread t = new Thread(r, "admin-timer"); t.setDaemon(true); return t; });
@@ -44,6 +45,7 @@ public final class AdminServer {
         this.cfg = cfg; this.me = me; this.access = access; this.audit = audit;
         this.shells = new Shells(cfg.sessionResume ? 600_000 : 0, audit);
         this.files = new FileOps(audit);
+        this.manage = new Manage(cfg, me.addr(), access, audit);
         this.resumes = new Handshake.Resumes(cfg.sessionResume);
     }
 
@@ -113,6 +115,7 @@ public final class AdminServer {
 
     private void open(Stream s, Map<String, Object> req, Handshake.Principal p) throws Exception {
         String kind = String.valueOf(req.get("kind"));
+        if (kind.equals("manage")) { Stream.only(req, Set.of("kind", "op", "args")); manage.open(s, req, p); return; }
         if (!kind.equals("shell") && !kind.equals("file")) throw new Err(Err.TARGET_NOT_ALLOWED, "管理端不支持 " + kind);
         Stream.only(req, kind.equals("shell") ? Set.of("kind", "user", "cols", "rows", "term", "attach", "have")
                 : Set.of("kind", "user", "op", "path", "to", "offset", "overwrite", "recursive"));

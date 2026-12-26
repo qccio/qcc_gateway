@@ -3,6 +3,8 @@
 #   qccgw status | log | restart | stop | start
 #   qccgw keys | add <公钥文件> | remove <名称或地址>      管理 authorized 目录里的公钥
 #   qccgw info | check | audit
+#   qccgw doctor     完整自检：端口、防火墙、开机自启、SSH
+#   qccgw mail login | test | status | logout     登录等安全事件的邮件通报
 #   qccgw upgrade [安装包]     升级：不带文件 = 下载最新正式版；必须通过发布签名
 #   qccgw upgrade --unsigned <安装包>     安装自己编译的版本（不验签）
 #   qccgw ssh status | off | confirm | on
@@ -86,9 +88,11 @@ case "$1" in
   status) systemctl --no-pager -n 0 status $UNIT; gw check ;;
   log) journalctl -u $UNIT -n 100 -f ;;
   info|keys|check|audit) gw "$1" ;;
+  mail) gw mail "$2" ;;
+  doctor) sh "$APP/current/gateway_check.sh" ;;
   add) gw add "$2" ;;
   upgrade) upgrade "$2" "$3" ;;
   remove) gw remove "$2" ;;
-  ssh) case "$2" in off) ssh_off ;; confirm) ssh_confirm ;; on) ssh_on ;; status|"") ssh_status ;; *) sed -n 2,14p "$0"; exit 2 ;; esac ;;
-  *) sed -n 2,14p "$0"; exit 2 ;;
+  ssh) case "$2" in off) ssh_off ;; confirm) ssh_confirm ;; on) ssh_on ;; status|"") ssh_status ;; *) sed -n 2,13p "$0"; exit 2 ;; esac ;;
+  *) sed -n 2,13p "$0"; exit 2 ;;
 esac

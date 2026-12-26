@@ -11,7 +11,7 @@ VERSION=$(sed -n 's/.*VERSION = "\([0-9.]*\)".*/\1/p' src/main/java/qcc/gateway/
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 D=build/dist/qcc_gateway; rm -rf build/dist; mkdir -p build/jre build/dist
 pack() { # 名称 [Java 包]
-  rm -rf $D; mkdir -p $D; cp $JAR deploy/install.sh deploy/qccgw LICENSE $D/; echo "$VERSION" >$D/VERSION; [ -z "${2:-}" ] || cp "$2" "$D/runtime-$1.tar.gz"
+  rm -rf $D; mkdir -p $D; cp $JAR deploy/install.sh deploy/qccgw deploy/gateway_check.sh LICENSE $D/; echo "$VERSION" >$D/VERSION; [ -z "${2:-}" ] || cp "$2" "$D/runtime-$1.tar.gz"
   o=build/dist/qcc_gateway-$1.tar.gz
   # macOS 的 tar 会带扩展属性文件，关闭它
   COPYFILE_DISABLE=1 tar czf $o -C build/dist qcc_gateway; rm -rf $D

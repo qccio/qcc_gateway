@@ -35,7 +35,7 @@ import java.util.Map;
  *   java -cp qcc_gateway.jar qcc.gateway.Release sign release.key 文件…   为安装包签名
  */
 public final class Release {
-    public static final String PRODUCT = "qcc_gateway", VERSION = "0.3.0";
+    public static final String PRODUCT = "qcc_gateway", VERSION = "0.4.0";
     /** 发布者地址。自己编译、自己发布时换成自己的；为空时不接受任何签名。 */
     public static final String ADDRESS = "";
     private static final int ITER = 600_000;

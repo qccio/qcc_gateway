@@ -43,7 +43,7 @@ fi
 step "准备文件"
 VER=$(sha256sum "$HERE/qcc_gateway.jar" | cut -c1-12); DIR=$APP/versions/$VER
 rm -rf "$DIR.tmp"; mkdir -p "$DIR.tmp"
-cp "$HERE/qcc_gateway.jar" "$HERE/qccgw" "$HERE/VERSION" "$DIR.tmp/"
+cp "$HERE/qcc_gateway.jar" "$HERE/qccgw" "$HERE/VERSION" "$HERE/gateway_check.sh" "$DIR.tmp/"
 if [ -f "$HERE/runtime-$A.tar.gz" ]; then
   mkdir "$DIR.tmp/runtime"; tar xzf "$HERE/runtime-$A.tar.gz" -C "$DIR.tmp/runtime" --strip-components=1 --no-same-owner
   J=$DIR.tmp/runtime/bin/java
