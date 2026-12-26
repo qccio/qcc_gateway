@@ -41,8 +41,11 @@ public final class GatewayConfig {
     /** 写给应用的 X-Forwarded-Proto。应用靠它判断“是否安全连接”（安全 Cookie、跳转地址）时改为 https。 */
     public String forwardedProto = "qssl";
 
-    /** http = 改写来源 IP 头；access 空 = 公开，否则为允许的地址。 */
-    public record Target(String name, boolean http, String host, int port, List<String> access) {}
+    /**
+     * http = 改写来源 IP 头；access 空 = 公开，否则为允许的地址。
+     * listen = 另外单独对外开放的 QCC-SSL 端口（0 = 只能经主端口按名称访问）；site = 传给应用的 Host（空 = 不改）。
+     */
+    public record Target(String name, boolean http, String host, int port, List<String> access, int listen, String site) {}
 
     public List<String> adminUsers() { return split(adminUsers); }
     public Path path(String p) { return Path.of(home).toAbsolutePath().normalize().resolve(p); }
@@ -59,7 +62,7 @@ public final class GatewayConfig {
         {
             Properties p = new Properties();
             p.load(new StringReader(text));
-            Map<String, String> url = new LinkedHashMap<>(), acc = new LinkedHashMap<>();
+            Map<String, String> url = new java.util.TreeMap<>(), acc = new LinkedHashMap<>(), lis = new LinkedHashMap<>(), site = new LinkedHashMap<>();
             for (String k : p.stringPropertyNames()) {
                 String v = p.getProperty(k).strip();
                 switch (k) {
@@ -79,12 +82,17 @@ public final class GatewayConfig {
                     default -> {
                         if (k.matches("target\\.[a-z0-9-]{1,32}")) url.put(k.substring(7), v);
                         else if (k.matches("target\\.[a-z0-9-]{1,32}\\.access")) acc.put(k.substring(7, k.length() - 7), v);
+                        else if (k.matches("target\\.[a-z0-9-]{1,32}\\.port")) lis.put(k.substring(7, k.length() - 5), v);
+                        else if (k.matches("target\\.[a-z0-9-]{1,32}\\.host")) site.put(k.substring(7, k.length() - 5), v);
                         else throw new IllegalArgumentException("gateway.properties 里有不认识的配置项：" + k);
                     }
                 }
             }
             for (String n : acc.keySet()) if (!url.containsKey(n)) throw new IllegalArgumentException("target." + n + ".access 没有对应的 target." + n);
-            url.forEach((n, v) -> c.targets.put(n, target(c, n, v, acc.get(n))));
+            for (Map<String, String> m : List.of(lis, site)) for (String n : m.keySet()) if (!url.containsKey(n)) throw new IllegalArgumentException("target." + n + " 没有写目标地址");
+            url.forEach((n, v) -> c.targets.put(n, target(c, n, v, acc.get(n), lis.getOrDefault(n, ""), site.getOrDefault(n, ""))));
+            java.util.Set<Integer> used = new java.util.HashSet<>(List.of(c.port));
+            for (Target t : c.targets.values()) if (t.listen != 0 && !used.add(t.listen)) throw new IllegalArgumentException("对外端口 " + t.listen + " 重复，或与网关端口相同");
         }
         if (!c.netUser.matches("[a-z_][a-z0-9_-]{0,31}") || c.netUser.equals("root")) throw new IllegalArgumentException("netUser 无效（不能是 root）");
         if (c.adminUsers().isEmpty()) throw new IllegalArgumentException("admin.users 不能为空");
@@ -92,7 +100,7 @@ public final class GatewayConfig {
     }
 
     /** target.web=http://127.0.0.1:8080   target.db=tcp://127.0.0.1:3306 */
-    private static Target target(GatewayConfig c, String n, String v, String access) {
+    private static Target target(GatewayConfig c, String n, String v, String access, String listen, String site) {
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("(http|tcp)://(\\d{1,3}(?:\\.\\d{1,3}){3}|\\[[0-9a-fA-F:]+]):(\\d{1,5})").matcher(v);
         if (!m.matches()) throw new IllegalArgumentException("target." + n + " 格式应为 http://127.0.0.1:8080 或 tcp://127.0.0.1:3306（必须写 IP）");
         String host = m.group(2);
@@ -103,7 +111,17 @@ public final class GatewayConfig {
         List<String> a = access.equals("public") ? List.of() : split(access);
         for (String x : a) if (!qcc.auth.crypto.QccAddress.isValid(x)) throw new IllegalArgumentException("target." + n + ".access 地址无效：" + x);
         if (!access.equals("public") && a.isEmpty()) throw new IllegalArgumentException("target." + n + ".access 不能为空");
-        return new Target(n, m.group(1).equals("http"), host.replaceAll("[\\[\\]]", ""), port, a);
+        if (!site.isEmpty() && (!m.group(1).equals("http") || !site.matches("[0-9A-Za-z](?:[0-9A-Za-z.-]{0,251}[0-9A-Za-z])?"))) throw new IllegalArgumentException("target." + n + ".host 只能是域名，并且只用于网站");
+        // 网络进程没有特权，不能监听 1024 以下的端口
+        return new Target(n, m.group(1).equals("http"), host.replaceAll("[\\[\\]]", ""), port, a, listen.isEmpty() ? 0 : num("target." + n + ".port", listen, 1024, 65535), site);
+    }
+
+    /** 在配置文本里替换（lines 非空）或删除一个转发目标，其余内容与注释不动。 */
+    public static String edit(String text, String name, List<String> lines) {
+        StringBuilder b = new StringBuilder();
+        for (String l : text.split("\\R", -1)) if (!l.matches("\\s*target\\." + java.util.regex.Pattern.quote(name) + "(\\.(access|port|host))?\\s*[=:].*")) b.append(l).append('\n');
+        String r = b.toString().stripTrailing() + "\n";
+        return lines.isEmpty() ? r : r + String.join("\n", lines) + "\n";
     }
 
     private static int num(String k, String v, int lo, int hi) {

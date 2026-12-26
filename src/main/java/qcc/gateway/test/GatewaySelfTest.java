@@ -239,6 +239,9 @@ public final class GatewaySelfTest {
 
         System.out.println("10. 网关设置（真实管理端，经 Unix 套接字）");
         manage(Files.createTempDirectory(home, "mg"));
+
+        System.out.println("11. 端口映射与国家");
+        maps(Files.createTempDirectory(home, "map"));
         System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
     }
@@ -247,7 +250,7 @@ public final class GatewaySelfTest {
 
     static void manage(Path h) throws Exception {
         int port;
-        try (var t = new ServerSocket(0)) { port = t.getLocalPort(); }
+        try (var t = new java.net.ServerSocket(0)) { port = t.getLocalPort(); }
         GatewayConfig cfg = GatewayConfig.parse("bind=127.0.0.1\nport=" + port + "\n", h.toString());
         Handshake.Identity adm = GwClient.identity(MlDsa87.generate()), w = GwClient.identity(MlDsa87.generate()), ops = GwClient.identity(MlDsa87.generate());
         Files.createDirectories(h.resolve("authorized"));
@@ -265,7 +268,7 @@ public final class GatewaySelfTest {
         };
         Path sock = h.resolve("s");
         srv.start(sock);
-        var net = new NetServer(cfg, GwClient.identity(MlDsa87.generate()), adm.addr(), sock);
+        var net = new qcc.gateway.net.NetServer(cfg, GwClient.identity(MlDsa87.generate()), adm.addr(), sock);
         Thread.ofPlatform().daemon(true).start(() -> { try { net.run(); } catch (Exception e) { e.printStackTrace(); } });
         Thread.sleep(300);
         java.util.function.Function<Handshake.Identity, GwClient> in = who -> {
@@ -291,11 +294,66 @@ public final class GatewaySelfTest {
         c.manage("mail.off", "{}", w, adm.addr());
         ok("停用前通知收件人", qcc.gateway.Notifier.settings(h) == null && out.size() == 3 && out.get(2).startsWith("new@b.co|"));
         ok("未知操作", code(() -> c.manage("mail.steal")) == Err.TARGET_NOT_ALLOWED);
-        var ps = qcc.gateway.admin.Inspect.ports();
-        try (var t = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))) {
+        int[] reloads = {0};
+        Path conf = h.resolve("gateway.properties");
+        Files.writeString(conf, "# 我的注释\nport=" + cfg.port + "\n");
+        srv.manage.enable(conf, () -> reloads[0]++);
+        String m1 = "{\"name\":\"web\",\"http\":true,\"local\":8080,\"port\":9111,\"site\":\"\",\"access\":\"public\",\"create\":true}";
+        c.manage("map.set", m1, w, adm.addr());
+        until(() -> reloads[0] == 1);
+        ok("添加端口映射", reloads[0] == 1 && Files.readString(conf).contains("# 我的注释") && GatewayConfig.load(conf).targets.get("web").listen() == 9111 && String.valueOf(c.manage("maps")).contains("name=web"));
+        ok("同名、注入、坏名单被拒绝，配置不变", code(() -> c.manage("map.set", m1, w, adm.addr())) == Err.IO && code(() -> c.manage("map.set", m1.replace("true}", "false}").replace("public", "Qbad"), w, adm.addr())) == Err.IO
+                && code(() -> c.manage("map.set", m1.replace("true}", "false}").replace("\"site\":\"\"", "\"site\":\"a\\nport=1\""), w, adm.addr())) == Err.IO && GatewayConfig.load(conf).targets.get("web").access().isEmpty());
+        c.manage("map.del", "{\"name\":\"web\"}", w, adm.addr());
+        until(() -> reloads[0] == 2);
+        ok("删除端口映射", reloads[0] == 2 && GatewayConfig.load(conf).targets.isEmpty());
+        try (var t = new java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))) {
             ok("端口与程序对应", qcc.gateway.admin.Inspect.ports().stream().anyMatch(p -> p.port() == t.getLocalPort() && p.scope().equals("local") && p.pid() == ProcessHandle.current().pid() && p.program().startsWith("qcc.gateway")));
         }
         srv.stop();
+    }
+
+    static int free() throws IOException { try (var t = new java.net.ServerSocket(0)) { return t.getLocalPort(); } }
+
+    static void maps(Path h) throws Exception {
+        ok("国家：IPv4 / IPv6 / 内网", qcc.gateway.Geo.code("103.197.243.82").equals("KH") && qcc.gateway.Geo.country("103.197.243.82").equals("柬埔寨") && qcc.gateway.Geo.code("2001:f40:978::1").equals("MY")
+                && qcc.gateway.Geo.code("192.168.1.1").isEmpty() && qcc.gateway.Geo.code("::1").isEmpty() && qcc.gateway.Geo.code("evil.example.com").isEmpty());
+        var web = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        web.createContext("/", x -> { byte[] b = ("host=" + x.getRequestHeaders().getFirst("Host")).getBytes(); x.sendResponseHeaders(200, b.length); x.getResponseBody().write(b); x.close(); });
+        web.start();
+        int app = web.getAddress().getPort(), main = free(), pub = free();
+        Handshake.Identity node = GwClient.identity(MlDsa87.generate()), adm = GwClient.identity(MlDsa87.generate()), w = GwClient.identity(MlDsa87.generate());
+        String nic = java.net.NetworkInterface.networkInterfaces().filter(n -> { try { return n.isUp() && !n.isLoopback(); } catch (IOException e) { return false; } })
+                .flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> a instanceof java.net.Inet4Address).map(java.net.InetAddress::getHostAddress).findFirst().orElse(null);
+        String text = "# 注释\nport=" + main + "\ntarget.site=http://127.0.0.1:" + app + "\ntarget.site.access=public\ntarget.site.port=" + pub + "\ntarget.site.host=safe.qccio.com\n"
+                + "target.same=http://127.0.0.1:" + app + "\ntarget.same.access=" + w.addr() + "\ntarget.same.port=" + app + "\n";
+        GatewayConfig cfg = GatewayConfig.parse(text, h.toString());
+        var net = new qcc.gateway.net.NetServer(cfg, node, adm.addr(), h.resolve("none"));
+        Thread.ofPlatform().daemon(true).start(() -> { try { net.run(); } catch (Exception e) { e.printStackTrace(); } });
+        Thread.sleep(600);
+        java.util.function.BiFunction<String, GwClient, String> get = (target, c) -> {
+            try {
+                Stream s = c.conn().open(target == null ? Stream.map("kind", "http") : Stream.map("kind", "http", "target", target));
+                s.write("GET / HTTP/1.1\r\nHost: 127.0.0.1:5\r\n\r\n".getBytes());
+                s.eof();
+                String r = new String(GwClient.all(s));
+                return r.substring(r.indexOf("\r\n\r\n") + 4);
+            } catch (IOException e) { return "拒绝"; }
+        };
+        GwClient c = GwClient.login(GwClient.dial("127.0.0.1", pub, null), node.addr(), null, 0, null);
+        ok("单独端口：不写名称直接到达，并改写域名", get.apply(null, c).equals("host=safe.qccio.com"));
+        ok("单独端口不能访问其他目标", get.apply("same", c).equals("拒绝"));
+        ok("单独端口不接受管理身份", !GwClient.probe("127.0.0.1", pub, adm.addr()));
+        ok("主端口仍可按名称访问", get.apply("site", GwClient.login(GwClient.dial("127.0.0.1", main, null), node.addr(), null, 0, null)).equals("host=safe.qccio.com"));
+        if (nic != null) {
+            ok("对外端口与应用端口相同", get.apply(null, GwClient.login(GwClient.dial(nic, app, null), node.addr(), w, 0, null)).equals("host=127.0.0.1:5"));
+            ok("不在名单里的证书和匿名被拒绝", code(() -> GwClient.login(GwClient.dial(nic, app, null), node.addr(), null, 0, null)) == Err.NOT_AUTHORISED && code(() -> GwClient.login(GwClient.dial(nic, app, null), node.addr(), adm, 0, null)) == Err.NOT_AUTHORISED);
+        }
+        String e = GatewayConfig.edit(text, "site", List.of());
+        ok("删除映射只动它自己的几行", e.startsWith("# 注释\nport=") && !e.contains("target.site") && e.contains("target.same.port") && GatewayConfig.parse(e, h.toString()).targets.size() == 1);
+        ok("端口冲突、低端口被拒绝", bad("port=9443\ntarget.a=tcp://127.0.0.1:1\ntarget.a.access=public\ntarget.a.port=9443\n") && bad("target.a=tcp://127.0.0.1:1\ntarget.a.access=public\ntarget.a.port=443\n")
+                && bad("target.a.port=5000\n"));
+        web.stop(0);
     }
 
     static void mail(Path h) throws Exception {

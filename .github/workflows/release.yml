@@ -1,4 +1,4 @@
-# 推送标签 v0.2.0 → 编译、自测、打包 → 发布到 Releases
+# 推送标签 v0.3.0 → 编译、自测、打包 → 发布到 Releases
 name: release
 on:
   push:
@@ -22,6 +22,8 @@ jobs:
             21
       - name: 核对版本号
         run: grep -q "VERSION = \"${GITHUB_REF_NAME#v}\"" src/main/java/qcc/gateway/Release.java || { echo "标签与 Release.VERSION 不一致"; exit 1; }
+      - name: 更新国家数据（失败时用仓库里的）
+        run: bash deploy/geo.sh || echo '没有更新国家数据'
       - run: bash gradlew --no-daemon -Porg.gradle.java.installations.fromEnv=JAVA_HOME_25_X64 jar
       - run: $JAVA_HOME_25_X64/bin/java -cp build/libs/qcc_gateway.jar qcc.gateway.test.GatewaySelfTest
       - run: bash deploy/pack.sh

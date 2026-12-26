@@ -59,7 +59,7 @@ public final class GatewayServer {
         try { cfg = GatewayConfig.load(conf); } catch (IllegalArgumentException e) { System.err.println("配置错误：" + e.getMessage()); System.exit(2); return; }
         if (cmd.equals("start") && rest.size() > 1) cfg.authKeys = String.join(",", rest.subList(1, rest.size()));
         switch (cmd) {
-            case "start" -> start(cfg);
+            case "start" -> start(cfg, conf);
             case "info" -> System.out.println(uri(cfg, ids(cfg)));
             case "keys" -> { for (Access.Member m : new Access(cfg, null).list())
                     System.out.println(m.name() + "  " + m.addr() + "  用户：" + String.join(",", m.users()) + (m.expiresAt() > 0 ? "  到期：" + new java.util.Date(m.expiresAt()) : "") + "  " + m.file().getFileName()); }
@@ -89,7 +89,7 @@ public final class GatewayServer {
 
     // ═══ 管理进程 ═════════════════════════════════════════════════
 
-    private static void start(GatewayConfig cfg) throws Exception {
+    private static void start(GatewayConfig cfg, Path conf) throws Exception {
         MlKem1024.startupCheck();
         Path home = cfg.path("");
         Files.createDirectories(home);
@@ -112,7 +112,7 @@ public final class GatewayServer {
         long bad = Audit.verify(cfg.path("audit.log"));
         new Notifier(cfg.path(""), admin.addr(), null).start(audit, cfg.path("audit.log"));
         if (bad != 0) { log.warn("审计日志从第 " + bad + " 行开始不一致：可能被改动过"); audit.write("audit.broken", "line", bad); }
-        audit.write("start", "nodeId", nodeKey[0].addr(), "adminId", admin.addr());
+        audit.write("start", "version", Release.VERSION, "nodeId", nodeKey[0].addr(), "adminId", admin.addr());
         Access access = new Access(cfg, audit);
 
         // 运行目录：root 所有；只有网络进程的组能进入并连接套接字，不能写
@@ -120,7 +120,18 @@ public final class GatewayServer {
         Files.createDirectories(runDir);
         Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwx------"));
         Path sock = runDir.resolve("admin.sock");
+        Process[] child = new Process[1];
         AdminServer srv = new AdminServer(cfg, admin, access, audit);
+        // 改了端口映射：只重启网络进程。管理会话与终端都在本进程里，客户端几秒内自动恢复，不用密码
+        GatewayConfig[] net = {cfg};
+        boolean[] again = {false};
+        srv.manage.enable(conf, () -> {
+            GatewayConfig n = GatewayConfig.load(conf);
+            if (n.port != cfg.port || !n.bind.equals(cfg.bind)) throw new IllegalStateException("主端口也改过，需要执行 qccgw restart");
+            net[0] = n;
+            again[0] = true;
+            if (child[0] != null) child[0].destroy();
+        });
         srv.start(sock);
         if (run("chgrp", cfg.netUser, runDir.toString(), sock.toString()) != 0) throw new IllegalStateException("设置运行目录权限失败");
         Files.setPosixFilePermissions(sock, PosixFilePermissions.fromString("rw-rw----"));
@@ -134,7 +145,6 @@ public final class GatewayServer {
         Files.copy(jar, copy, StandardCopyOption.REPLACE_EXISTING);
         Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("rw-r--r--"));
 
-        Process[] child = new Process[1];
         boolean[] stopping = {false};
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             stopping[0] = true;
@@ -152,9 +162,10 @@ public final class GatewayServer {
         long wait = 1_000;
         while (!stopping[0]) {
             long t0 = System.currentTimeMillis();
-            child[0] = spawn(cfg, copy, nodeBlob, admin.addr(), sock);
+            child[0] = spawn(net[0], copy, nodeBlob, admin.addr(), sock);
             int code = child[0].waitFor();
             if (stopping[0]) break;
+            if (again[0]) { again[0] = false; wait = 1_000; continue; }
             audit.write("net.exit", "code", (long) code);
             wait = System.currentTimeMillis() - t0 > 60_000 ? 1_000 : Math.min(wait * 2, 30_000);
             log.warn("网络进程退出（" + code + "），" + wait / 1000 + " 秒后重启");

@@ -137,7 +137,7 @@ public final class Notifier {
         try { return clean(Files.readString(Path.of("/etc/hostname")), 40); } catch (IOException e) { return "server"; }
     }
 
-    private static void write(Path f, String text) throws IOException {
+    public static void write(Path f, String text) throws IOException {
         Path t = Files.createTempFile(f.toAbsolutePath().getParent(), ".tmp", "", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         Files.writeString(t, text);
         Files.move(t, f, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -280,6 +280,7 @@ public final class Notifier {
         return s.length() > max ? s.substring(0, max) + "…" : s;
     }
     private static String time(Object at, ZoneId z) { return at instanceof Long t ? DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss xxx").withZone(z).format(Instant.ofEpochMilli(t)) : "?"; }
+    private static String place(Object ip) { String c = ip == null ? "" : Geo.country(ip.toString()); return c.isEmpty() ? "" : "（" + c + "）"; }
     private static String title(String ev) {
         return switch (ev) {
             case "login.ok" -> "登录成功"; case "login.resume" -> "会话换了来源 IP"; case "keys.changed" -> "登录证书名单有变化"; case "revoked" -> "授权已撤销，连接已断开";
@@ -296,8 +297,8 @@ public final class Notifier {
         int nf = 0, nb = 0, exits = 0;
         for (Map<String, Object> m : list) {
             String ev = String.valueOf(m.get("event"));
-            if (ev.equals("login.fail")) { nf++; fails.merge(clean(m.get("ip"), 60) + "  " + clean(m.get("reason"), 60), 1, Integer::sum); continue; }
-            if (ev.equals("login.blocked")) { nb++; fails.merge(clean(m.get("ip"), 60) + "  已封锁 " + m.get("minutes") + " 分钟", 1, Integer::sum); continue; }
+            if (ev.equals("login.fail")) { nf++; fails.merge(clean(m.get("ip"), 60) + place(m.get("ip")) + "  " + clean(m.get("reason"), 60), 1, Integer::sum); continue; }
+            if (ev.equals("login.blocked")) { nb++; fails.merge(clean(m.get("ip"), 60) + place(m.get("ip")) + "  已封锁 " + m.get("minutes") + " 分钟", 1, Integer::sum); continue; }
             if (ev.equals("net.exit")) { exits++; continue; }
             g.computeIfAbsent(ev + "|" + (ev.startsWith("login.") ? m.get("addr") + "|" + m.get("ip") + "|" + m.get("device") : m.get("n")), k -> new ArrayList<>()).add(m);
         }
@@ -311,16 +312,17 @@ public final class Notifier {
             String ev = String.valueOf(m.get("event")), who = clean(m.get("name"), 40), ip = clean(m.get("ip"), 60);
             b.append("\n【").append(title(ev)).append("】").append(time(m.get("at"), s.zone)).append('\n');
             if (m.get("addr") != null) b.append("  证书：").append(who.isEmpty() ? "" : who + "  ").append(clean(m.get("addr"), 40)).append('\n');
-            if (!ip.isEmpty()) b.append("  来源 IP：").append(ip).append('\n');
+            if (!ip.isEmpty()) b.append("  来源 IP：").append(ip).append(place(ip)).append('\n');
             if (m.get("device") != null) b.append("  设备：").append(clean(m.get("device"), 60)).append("（由客户端自己填写）\n");
             if (ev.startsWith("login.") && m.get("minutes") != null) b.append("  会话：").append(m.get("minutes")).append(" 分钟\n");
+            if (m.get("version") != null) b.append("  版本：").append(clean(m.get("version"), 20)).append('\n');
             for (String k : List.of("added", "removed", "changed", "detail")) if (!clean(m.get(k), 400).isEmpty())
                 b.append(k.equals("added") ? "  新增：" : k.equals("removed") ? "  删除：" : k.equals("detail") ? "  内容：" : "  修改：").append(clean(m.get(k), 400)).append('\n');
             b.append("  审计序号：").append(String.join("、", new LinkedHashSet<>(x.stream().map(y -> "#" + y.get("n")).toList()))).append('\n');
             advise |= ev.equals("login.ok") || ev.equals("login.resume") || ev.equals("keys.changed") || ev.startsWith("config");
             if (subject == null) subject = switch (ev) {
-                case "login.ok" -> "登录成功：" + who + " 来自 " + ip;
-                case "login.resume" -> "会话换了来源 IP：" + who + " 来自 " + ip;
+                case "login.ok" -> "登录成功：" + who + " 来自 " + ip + place(ip);
+                case "login.resume" -> "会话换了来源 IP：" + who + " 来自 " + ip + place(ip);
                 case "start" -> "网关启动";
                 default -> title(ev);
             };

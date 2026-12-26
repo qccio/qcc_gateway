@@ -53,11 +53,58 @@ public final class NetServer implements Handshake.Auth {
         srv.bind(new InetSocketAddress(cfg.bind, cfg.port), 512);
         log.info("监听 " + cfg.bind + ":" + cfg.port + "，转发目标：" + (cfg.targets.isEmpty() ? "无" : String.join(", ", cfg.targets.keySet())));
         Thread.ofPlatform().daemon(true).name("expire").start(this::expire);
+        if (cfg.targets.values().stream().anyMatch(t -> t.listen() != 0)) Thread.ofPlatform().daemon(true).name("map").start(this::maps);
+        accept(srv, null);
+    }
+
+    // ═══ 单独对外的端口 ═══════════════════════════════════════════════
+
+    private final Map<InetSocketAddress, ServerSocketChannel> open = new ConcurrentHashMap<>();
+    private final Set<String> warned = ConcurrentHashMap.newKeySet();
+
+    /**
+     * 对外端口与本机应用端口相同时，应用已经占用 127.0.0.1 上的这个端口，所以只监听每块网卡自己的地址；地址会变（动态 IPv6），定时重查。
+     * 某个端口打不开只影响它自己，主端口不受影响。
+     */
+    private void maps() {
         while (true) {
+            Map<InetSocketAddress, Target> want = new java.util.HashMap<>();
+            for (Target t : cfg.targets.values()) if (t.listen() != 0) {
+                boolean any = cfg.bind.equals("0.0.0.0") || cfg.bind.equals("::");
+                if (!any || t.listen() != t.port()) want.put(new InetSocketAddress(cfg.bind, t.listen()), t);
+                else for (InetAddress a : addresses()) want.put(new InetSocketAddress(a, t.listen()), t);
+            }
+            open.forEach((a, s) -> { if (!want.containsKey(a)) { open.remove(a); try { s.close(); } catch (IOException ignored) { } } });
+            want.forEach((a, t) -> {
+                if (open.containsKey(a)) return;
+                try {
+                    ServerSocketChannel s = ServerSocketChannel.open();
+                    s.setOption(StandardSocketOptions.SO_REUSEADDR, true);
+                    try { s.bind(a, 512); } catch (IOException e) { s.close(); throw e; }
+                    open.put(a, s);
+                    warned.remove(a.toString());
+                    log.info("端口 " + a.getPort() + " → " + t.host() + ":" + t.port() + "（" + t.name() + "）");
+                    Thread.ofPlatform().daemon(true).name("map-" + a.getPort()).start(() -> accept(s, t));
+                } catch (IOException e) { if (warned.add(a.toString())) log.warn("端口 " + a.getPort() + " 无法监听：" + e.getMessage() + "。本机应用要改为只监听 127.0.0.1"); }
+            });
+            try { Thread.sleep(15_000); } catch (InterruptedException e) { return; }
+        }
+    }
+
+    private static List<InetAddress> addresses() {
+        try {
+            return java.net.NetworkInterface.networkInterfaces().filter(n -> { try { return n.isUp() && !n.isLoopback(); } catch (java.net.SocketException e) { return false; } })
+                    .flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> !a.isLinkLocalAddress() && !a.isLoopbackAddress()).toList();
+        } catch (java.net.SocketException e) { return List.of(); }
+    }
+
+    /** only = 这个端口只通向一个目标；null = 主端口。 */
+    private void accept(ServerSocketChannel srv, Target only) {
+        while (srv.isOpen()) {
             SocketChannel c;
             try { c = srv.accept(); }
-            catch (IOException e) { log.warn("接受连接失败：" + e.getMessage()); try { Thread.sleep(200); } catch (InterruptedException x) { return; } continue; }
-            Thread.ofVirtual().start(() -> serve(c));
+            catch (IOException e) { if (!srv.isOpen()) return; log.warn("接受连接失败：" + e.getMessage()); try { Thread.sleep(200); } catch (InterruptedException x) { return; } continue; }
+            Thread.ofVirtual().start(() -> serve(c, only));
         }
     }
 
@@ -68,7 +115,7 @@ public final class NetServer implements Handshake.Auth {
     }
     private static void give(Map<String, Integer> m, String k) { m.computeIfPresent(k, (x, n) -> n <= 1 ? null : n - 1); }
 
-    private void serve(SocketChannel c) {
+    private void serve(SocketChannel c, Target only) {
         String key = null;
         boolean held = false;
         all.incrementAndGet();
@@ -88,16 +135,16 @@ public final class NetServer implements Handshake.Auth {
             dl.cancel(false);
             String id;
             try { id = Handshake.helloId(first); } catch (Err e) { Handshake.refuse(l, e); return; }
-            if (id.equals(adminId)) {
+            if (only == null && id.equals(adminId)) {
                 give(pending, key); held = false;
                 admin(l, first, key);
             } else if (id.equals(me.addr())) {
                 if (nodes.incrementAndGet() > cfg.maxConnections) { nodes.decrementAndGet(); Handshake.refuse(l, new Err(Err.OVERLOADED, "节点繁忙", 5_000)); return; }
                 try {
-                    Handshake.Accepted ac = Handshake.accept(l, first, me, this, resumes);
+                    Handshake.Accepted ac = Handshake.accept(l, first, me, only == null ? this : new One(only), resumes);
                     give(pending, key); held = false;
                     live.put(ac, true);
-                    ac.conn().run((s, req) -> open(s, req, ac.who()), () -> { live.remove(ac); ac.onClosed().run(); });
+                    ac.conn().run((s, req) -> open(s, req, ac.who(), only), () -> { live.remove(ac); ac.onClosed().run(); });
                 } finally { nodes.decrementAndGet(); }
             } else Handshake.refuse(l, new Err(Err.UNKNOWN_ID, "不认识的身份"));
         } catch (IOException | RuntimeException e) {
@@ -130,9 +177,10 @@ public final class NetServer implements Handshake.Auth {
         try { while ((n = from.in.read(b)) >= 0) to.out.write(b, 0, n); } catch (IOException ignored) { }
     }
 
-    private void open(Stream s, Map<String, Object> req, Handshake.Principal p) throws Exception {
+    private void open(Stream s, Map<String, Object> req, Handshake.Principal p, Target only) throws Exception {
         Stream.only(req, Set.of("kind", "target"));
-        Target t = req.get("target") instanceof String n ? cfg.targets.get(n) : null;
+        Target t = req.get("target") instanceof String n ? cfg.targets.get(n) : req.get("target") == null ? only : null;
+        if (only != null && t != only) t = null;
         // 目标不存在、类型不符、没有权限：对外回答相同
         if (t == null || !(t.http() ? "http" : "tcp").equals(req.get("kind")) || !(t.access().isEmpty() || (p.addr() != null && t.access().contains(p.addr()))))
             throw new Err(Err.TARGET_NOT_ALLOWED, "目标不存在或不允许");
@@ -141,9 +189,18 @@ public final class NetServer implements Handshake.Auth {
 
     // ═══ 认证：匿名只能访问公开目标 ═══════════════════════════════════
 
-    @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) {
-        boolean ok = cfg.targets.values().stream().anyMatch(t -> t.access().isEmpty() || (addr != null && t.access().contains(addr)));
-        if (!ok) return null;
+    /** 单独端口的认证：只看这一个目标的名单。 */
+    private final class One implements Handshake.Auth {
+        final Target t;
+        One(Target t) { this.t = t; }
+        @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) { return grant(List.of(t), addr, device, ttl, ip); }
+        @Override public boolean still(Handshake.Principal p) { return NetServer.this.still(p); }
+    }
+
+    @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) { return grant(cfg.targets.values(), addr, device, ttl, ip); }
+
+    private Handshake.Principal grant(java.util.Collection<Target> list, String addr, String device, long ttl, String ip) {
+        if (list.stream().noneMatch(t -> t.access().isEmpty() || (addr != null && t.access().contains(addr)))) return null;
         long min = Math.min(cfg.sessionMaxMinutes, ttl > 0 ? ttl : cfg.sessionMaxMinutes);
         return new Handshake.Principal(addr, "", List.of(), device, ip, System.currentTimeMillis() + min * 60_000);
     }

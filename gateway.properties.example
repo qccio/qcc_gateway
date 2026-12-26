@@ -25,6 +25,10 @@ session.recheckSeconds=60
 #   public = 任何人；否则填允许的 QCC 地址，逗号分隔
 #target.web=http://127.0.0.1:8080
 #target.web.access=public
+# 可选：单独对外的 QCC-SSL 端口（1024 以上）；不写 = 只能经主端口按名称访问。端口号可以和应用相同，这时应用必须只监听 127.0.0.1
+#target.web.port=9111
+# 可选：传给网站的域名（一台服务器有多个网站时）
+#target.web.host=www.example.com
 # 目标不在本机时，需要先列入白名单
 #allowTargets=10.0.0.5:3306
 # 写给应用的 X-Forwarded-Proto：qssl 或 https

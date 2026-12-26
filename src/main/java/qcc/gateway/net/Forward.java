@@ -66,7 +66,7 @@ final class Forward {
         StreamIn in = new StreamIn(s);
         s.opened("ok", true);
         Head h = Head.read(in);
-        String req = h.build(ip, addr, proto);
+        String req = h.build(ip, addr, proto, t.site());
         try (Socket k = connect(t, s)) {
             OutputStream o = k.getOutputStream();
             o.write(req.getBytes(StandardCharsets.ISO_8859_1));
@@ -146,9 +146,9 @@ final class Forward {
             return h;
         }
 
-        String build(String ip, String addr, String proto) {
+        String build(String ip, String addr, String proto, String site) {
             StringBuilder b = new StringBuilder(line).append("\r\n");
-            for (String[] x : hs) b.append(x[0]).append(": ").append(x[1]).append("\r\n");
+            for (String[] x : hs) b.append(x[0]).append(": ").append(!site.isEmpty() && x[0].equalsIgnoreCase("host") ? site : x[1]).append("\r\n");
             b.append("X-Forwarded-For: ").append(ip).append("\r\nX-Real-IP: ").append(ip).append("\r\nX-Forwarded-Proto: ").append(proto).append("\r\n");
             if (addr != null) b.append("X-QCC-Address: ").append(addr).append("\r\n");
             if (upgrade != null) b.append("Connection: Upgrade\r\nUpgrade: ").append(upgrade).append("\r\n\r\n");

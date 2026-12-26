@@ -40,6 +40,10 @@ curl -fsSL https://github.com/qccio/qcc_gateway/releases/latest/download/get.sh 
 
 立即通报：登录成功、会话换了来源 IP、证书名单变化、网关启动。登录失败和被封锁的来源每 10 分钟汇总。配置在 `/var/lib/qccgateway/mail.properties`，修改后自动生效。
 
+## 数据来源 / Attribution
+
+登录记录与邮件里的国家由离线数据判断：[IP Geolocation by DB-IP](https://db-ip.com)（CC BY 4.0）。
+
 ## 安全设计 / Security
 
 - 两个进程：监听公网的进程以无特权用户 `qccgw` 运行，看不到管理会话的内容，也冒充不了管理端；root 进程只在本机 Unix 套接字上工作。

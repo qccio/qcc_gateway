@@ -7,6 +7,7 @@ import qcc.auth.json.StrictJson;
 import qcc.auth.ssl.QsslCrypto;
 import qcc.gateway.Audit;
 import qcc.gateway.GatewayConfig;
+import qcc.gateway.Geo;
 import qcc.gateway.Notifier;
 import qcc.gateway.Release;
 import qcc.gateway.link.Err;
@@ -34,7 +35,14 @@ import java.util.Set;
  *         sig = 私钥对 text() 的签名。会话被别人占用（例如电脑没锁）时，没有证书密码也改不了设置。
  */
 public final class Manage {
-    static final Set<String> READ = Set.of("overview", "mail", "events"), WRITE = Set.of("mail.login", "mail.set", "mail.test", "mail.off");
+    public interface Reload { void run() throws Exception; }
+    private Path file;
+    private Reload reload = () -> { };
+
+    /** file = 配置文件；reload = 让新的端口映射生效。 */
+    public void enable(Path file, Reload reload) { this.file = file; this.reload = reload; }
+
+    static final Set<String> READ = Set.of("overview", "mail", "events", "maps"), WRITE = Set.of("map.set", "map.del", "mail.login", "mail.set", "mail.test", "mail.off");
     private final GatewayConfig cfg;
     private final String adminId;
     private final Access access;
@@ -55,7 +63,7 @@ public final class Manage {
         if (!access.allowed(p.addr(), "root")) throw new Err(Err.PERMISSION, "只有可以使用 root 的证书才能查看和修改网关设置");
         String op = String.valueOf(q.get("op"));
         if (READ.contains(op)) {
-            byte[] b = Json.write(switch (op) { case "overview" -> overview(); case "mail" -> mail(); default -> events(); }).getBytes(StandardCharsets.UTF_8);
+            byte[] b = Json.write(switch (op) { case "overview" -> overview(); case "mail" -> mail(); case "maps" -> maps(); default -> events(); }).getBytes(StandardCharsets.UTF_8);
             s.opened("ok", true);
             s.write(b);
             s.eof();
@@ -78,6 +86,9 @@ public final class Manage {
             String done = change(op, StrictJson.parseObject(args.getBytes(StandardCharsets.UTF_8)), p);
             s.sendCtrl("ok", true, "msg", done);
             s.eof();
+            if (op.startsWith("map.")) Thread.ofVirtual().start(() -> {               // 先让客户端收到结果
+                try { Thread.sleep(500); reload.run(); } catch (Exception e) { audit.write("config.warn", "detail", "新的端口映射没有生效：" + e.getMessage()); }
+            });
         } catch (Err e) { throw e; } catch (Exception e) { throw new Err(Err.IO, e.getMessage() == null ? e.toString() : e.getMessage()); }
     }
 
@@ -125,11 +136,78 @@ public final class Manage {
             for (int i = l.length - 1; i >= (from > 0 ? 1 : 0) && out.size() < 200; i--) try {
                 Map<String, Object> e = new java.util.LinkedHashMap<>(StrictJson.parseObject(l[i].getBytes(StandardCharsets.UTF_8)));
                 String ev = String.valueOf(e.get("event"));
-                if (ev.startsWith("login.") || ev.startsWith("keys.") || ev.startsWith("config") || Set.of("revoked", "start", "stop", "net.exit", "audit.broken").contains(ev)) { e.remove("prev"); out.add(e); }
+                if (ev.startsWith("login.") || ev.startsWith("keys.") || ev.startsWith("config") || Set.of("revoked", "start", "stop", "net.exit", "audit.broken").contains(ev)) {
+                    e.remove("prev");
+                    if (e.get("ip") instanceof String ip) e.put("country", Geo.country(ip));
+                    out.add(e);
+                }
             } catch (RuntimeException ignored) { }
         }
         return Stream.map("events", out);
     }
+
+    /** 端口映射，以及本机那一端现在是哪个程序。 */
+    private Map<String, Object> maps() throws IOException {
+        GatewayConfig c = GatewayConfig.load(file);
+        List<Inspect.Port> ports = Inspect.ports();
+        List<Object> l = new ArrayList<>();
+        for (GatewayConfig.Target t : c.targets.values()) {
+            Inspect.Port app = ports.stream().filter(p -> p.proto().equals("tcp") && p.port() == t.port() && !p.program().startsWith("qcc.gateway.")).findFirst().orElse(null);
+            l.add(Stream.map("name", t.name(), "http", t.http(), "host", t.host(), "local", (long) t.port(), "port", (long) t.listen(), "site", t.site(), "access", String.join(",", t.access()),
+                    "app", app == null ? "" : app.unit().isEmpty() ? app.program() : app.unit(), "exposed", app != null && app.scope().equals("public"),
+                    "listening", t.listen() == 0 || ports.stream().anyMatch(p -> p.proto().equals("tcp") && p.port() == t.listen() && p.program().startsWith("qcc.gateway."))));
+        }
+        return Stream.map("maps", l, "port", (long) c.port);
+    }
+
+    private String map(String op, Map<String, Object> a, Handshake.Principal p) throws Exception {
+        if (file == null) throw new IllegalStateException("现在不能修改端口映射");
+        String name = str(a, "name"), text = Files.exists(file) ? Files.readString(file) : "", old = text;
+        if (!name.matches("[a-z0-9-]{1,32}")) throw new IllegalArgumentException("名称只能用小写字母、数字和 -，最多 32 个字符");
+        GatewayConfig.Target t = null;
+        if (op.equals("map.del")) {
+            Stream.only(a, Set.of("name"));
+            if (!GatewayConfig.parse(text, cfg.home).targets.containsKey(name)) throw new IllegalArgumentException("没有这个映射：" + name);
+            text = GatewayConfig.edit(text, name, List.of());
+            GatewayConfig.parse(text, cfg.home);
+        } else {
+            Stream.only(a, Set.of("name", "http", "local", "port", "site", "access", "create"));
+            if (Boolean.TRUE.equals(a.get("create")) && GatewayConfig.parse(text, cfg.home).targets.containsKey(name)) throw new IllegalArgumentException("已经有同名的映射：" + name);
+            long local = num(a, "local"), port = num(a, "port");
+            String site = str(a, "site").strip(), access = str(a, "access").strip();
+            if (local < 1 || local > 65535 || port < 0 || port > 65535) throw new IllegalArgumentException("端口必须是 1–65535");
+            if (local == cfg.port) throw new IllegalArgumentException("本机端口不能是网关自己的端口");
+            for (String v : List.of(site, access)) if (!v.matches("[0-9A-Za-z.,\\- ]*")) throw new IllegalArgumentException("含有不允许的字符");
+            List<String> l = new ArrayList<>(List.of("target." + name + "=" + (Boolean.TRUE.equals(a.get("http")) ? "http" : "tcp") + "://127.0.0.1:" + local, "target." + name + ".access=" + access));
+            if (port != 0) l.add("target." + name + ".port=" + port);
+            if (!site.isEmpty()) l.add("target." + name + ".host=" + site);
+            text = GatewayConfig.edit(text, name, l);
+            t = GatewayConfig.parse(text, cfg.home).targets.get(name);             // 整份配置核对通过才保存
+        }
+        if (text.equals(old)) return "没有变化";
+        Notifier.write(file, text);
+        audit.write("config", "addr", p.addr(), "name", p.name(), "ip", p.ip(), "detail", t == null ? "删除端口映射 " + name
+                : "端口映射 " + name + "：" + (t.listen() == 0 ? "主端口" : "端口 " + t.listen()) + " → 127.0.0.1:" + t.port() + "，" + (t.access().isEmpty() ? "公开" : "只允许 " + t.access().size() + " 个证书"));
+        if (t == null) return "已删除";
+        String r = "已保存";
+        if (t.listen() != 0) r += firewall(t.listen());
+        int local = t.port();
+        if (Inspect.ports().stream().noneMatch(x -> x.proto().equals("tcp") && x.port() == local && !x.program().startsWith("qcc.gateway."))) r += "。注意：本机端口 " + local + " 现在没有程序";
+        return r;
+    }
+
+    /** 本机防火墙开着时放行新端口；服务商后台的防火墙只能由用户处理。 */
+    private static String firewall(int port) {
+        if (Inspect.run("ufw", "status").contains("Status: active")) { Inspect.run("ufw", "allow", port + "/tcp"); return "，已在 ufw 放行 " + port; }
+        if (Inspect.run("firewall-cmd", "--state").strip().equals("running")) {
+            Inspect.run("firewall-cmd", "-q", "--permanent", "--add-port=" + port + "/tcp");
+            Inspect.run("firewall-cmd", "-q", "--add-port=" + port + "/tcp");
+            return "，已在 firewalld 放行 " + port;
+        }
+        return "";
+    }
+
+    private static long num(Map<String, Object> a, String k) { if (a.get(k) instanceof Long v) return v; throw new IllegalArgumentException("缺少 " + k); }
 
     // ═══ 修改 ═════════════════════════════════════════════════════
 
@@ -138,6 +216,7 @@ public final class Manage {
         Notifier.Settings old = null;
         try { old = Notifier.settings(home); } catch (RuntimeException ignored) { }          // 原配置写错时允许重新设置
         switch (op) {
+            case "map.set", "map.del" -> { return map(op, a, p); }
             case "mail.test" -> {
                 Stream.only(a, Set.of());
                 Notifier.test(home, adminId, opener);
