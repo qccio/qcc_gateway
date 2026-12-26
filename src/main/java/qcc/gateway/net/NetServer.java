@@ -8,6 +8,7 @@ import qcc.gateway.link.Err;
 import qcc.gateway.link.Handshake;
 import qcc.gateway.link.Link;
 import qcc.gateway.link.Stream;
+import qcc.gateway.link.WebSocket;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -130,6 +131,13 @@ public final class NetServer implements Handshake.Auth {
             if (all.get() > cfg.maxConnections + 2 * ADMIN_TOTAL || !(held = take(pending, key, PENDING_PER_IP))) { l.close(); return; }
             var dl = l.deadline(10_000);
             byte[] pre = l.in.readNBytes(QsslStream.PREFACE.length);
+            // 浏览器入口：只在单独开放的网站端口上接受，管理用的主端口不解析 HTTP
+            if (only != null && only.http() && pre.length == 8 && new String(pre, java.nio.charset.StandardCharsets.ISO_8859_1).startsWith("GET /")) {
+                Link w = WebSocket.accept(l, pre);
+                if (w == null) { l.close(); return; }
+                l = w;
+                pre = l.in.readNBytes(QsslStream.PREFACE.length);
+            }
             if (!java.util.Arrays.equals(pre, QsslStream.PREFACE)) { l.close(); return; }
             QsslStream.Outer first = QsslStream.readOuter(l.in, 1 + 64 * 1024);
             dl.cancel(false);

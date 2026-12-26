@@ -40,6 +40,11 @@ curl -fsSL https://github.com/qccio/qcc_gateway/releases/latest/download/get.sh 
 
 立即通报：登录成功、会话换了来源 IP、证书名单变化、网关启动。登录失败和被封锁的来源每 10 分钟汇总。配置在 `/var/lib/qccgateway/mail.properties`，修改后自动生效。
 
+## 网站 / Websites
+Qcc_term → 网关设置 → 端口映射，把只监听 127.0.0.1 的网站放到一个单独的 QCC-SSL 端口（例如 8443）。用 Qcc_term 的“在浏览器打开”，或用浏览器插件打开 `httpqs://<nodeId>@<主机>:8443/`。
+
+浏览器插件不能直接使用 TCP，所以网站端口同时接受 WebSocket（路径 `/qssl`），里面仍然是完整的 QCC-SSL。管理端口 9443 不接受 WebSocket。
+
 ## 数据来源 / Attribution
 
 登录记录与邮件里的国家由离线数据判断：[IP Geolocation by DB-IP](https://db-ip.com)（CC BY 4.0）。

@@ -2,6 +2,7 @@
 # Qcc_Gateway 运维命令。安装后在任何目录执行：
 #   qccgw status | log | restart | stop | start
 #   qccgw keys | add <公钥文件> | remove <名称或地址>      管理 authorized 目录里的公钥
+#   qccgw version    当前版本
 #   qccgw info | check | audit
 #   qccgw doctor     完整自检：端口、防火墙、开机自启、SSH
 #   qccgw mail login | test | status | logout     登录等安全事件的邮件通报
@@ -12,9 +13,12 @@
 #     confirm  从 Qcc_term 终端执行：确认后才永久关闭
 #     on       重新打开 SSH
 APP=/opt/qccgateway; DATA=/var/lib/qccgateway; UNIT=qcc-gateway; KEEP=$DATA/ssh.units; TIMER=qcc-ssh-restore
+case "$1" in version|-version|--version|-v|-V) echo "Qcc_Gateway $(cat "$APP/current/VERSION" 2>/dev/null || echo 未知版本)"; exit 0 ;; esac
 [ "$(id -u)" = 0 ] || { echo "需要 root"; exit 1; }
 if [ -x "$APP/current/runtime/bin/java" ]; then JAVA=$APP/current/runtime/bin/java; else JAVA=$(cat "$APP/java" 2>/dev/null || echo java); fi
 gw() { "$JAVA" -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -jar "$APP/current/qcc_gateway.jar" "$@" -c "$DATA/gateway.properties"; }
+
+help() { sed -n '2,/^APP=/{/^APP=/d;s/^# \{0,1\}//p}' "$0"; }
 
 ssh_units() { for u in ssh.socket sshd.socket ssh.service sshd.service; do
   # 别名（sshd.service → ssh.service）只算一次
@@ -93,6 +97,6 @@ case "$1" in
   add) gw add "$2" ;;
   upgrade) upgrade "$2" "$3" ;;
   remove) gw remove "$2" ;;
-  ssh) case "$2" in off) ssh_off ;; confirm) ssh_confirm ;; on) ssh_on ;; status|"") ssh_status ;; *) sed -n 2,13p "$0"; exit 2 ;; esac ;;
-  *) sed -n 2,13p "$0"; exit 2 ;;
+  ssh) case "$2" in off) ssh_off ;; confirm) ssh_confirm ;; on) ssh_on ;; status|"") ssh_status ;; *) help; exit 2 ;; esac ;;
+  *) help; exit 2 ;;
 esac

@@ -344,6 +344,16 @@ public final class GatewaySelfTest {
         ok("单独端口：不写名称直接到达，并改写域名", get.apply(null, c).equals("host=safe.qccio.com"));
         ok("单独端口不能访问其他目标", get.apply("same", c).equals("拒绝"));
         ok("单独端口不接受管理身份", !GwClient.probe("127.0.0.1", pub, adm.addr()));
+        try (Socket k = new Socket("127.0.0.1", pub)) {
+            k.getOutputStream().write("GET / HTTP/1.1\r\nHost: x\r\n\r\n".getBytes());
+            ok("普通浏览器打开时回答说明，不转发给应用", new String(k.getInputStream().readAllBytes(), "UTF-8").matches("(?s)HTTP/1.1 426 .*QCC-SSL.*"));
+        }
+        ok("浏览器入口：WebSocket 承载 QCC-SSL", ws(pub).equals("127"));
+        try (Socket k = new Socket("127.0.0.1", main)) {
+            k.setSoTimeout(3000);
+            k.getOutputStream().write("GET /qssl HTTP/1.1\r\nHost: x\r\n\r\n".getBytes());
+            ok("管理用的主端口不回答 HTTP", closed(k));
+        }
         ok("主端口仍可按名称访问", get.apply("site", GwClient.login(GwClient.dial("127.0.0.1", main, null), node.addr(), null, 0, null)).equals("host=safe.qccio.com"));
         if (nic != null) {
             ok("对外端口与应用端口相同", get.apply(null, GwClient.login(GwClient.dial(nic, app, null), node.addr(), w, 0, null)).equals("host=127.0.0.1:5"));
@@ -408,6 +418,23 @@ public final class GatewaySelfTest {
         ok("重启后补发没有发出的事件", !out.isEmpty() && out.get(0).contains("eve Qe") && out.get(0).contains("等 "));
         Files.writeString(h.resolve("mail.properties"), "from=a@b.c\nto=x@y.z\nrcpt=1\n");
         ok("写错配置项会提示", qcc.gateway.Notifier.status(h).contains("rcpt"));
+    }
+
+    static boolean closed(Socket k) { try { return k.getInputStream().read() < 0; } catch (java.net.SocketTimeoutException e) { return false; } catch (IOException e) { return true; } }
+
+    /** 经 WebSocket 发送前导与一个身份不存在的 ClientHello（拆成零碎的帧），返回对方外层帧的类型。 */
+    static String ws(int port) throws Exception {
+        var got = new java.util.concurrent.CompletableFuture<String>();
+        var w = java.net.http.HttpClient.newHttpClient().newWebSocketBuilder().buildAsync(java.net.URI.create("ws://127.0.0.1:" + port + "/qssl"), new java.net.http.WebSocket.Listener() {
+            @Override public java.util.concurrent.CompletionStage<?> onBinary(java.net.http.WebSocket s, java.nio.ByteBuffer b, boolean last) { if (b.remaining() > 4) got.complete((b.get(4) & 0xff) + ""); s.request(1); return null; }
+        }).get();
+        w.sendPing(java.nio.ByteBuffer.wrap(new byte[]{1, 2})).get();
+        byte[] m = "{\"id\":\"Qnobody\"}".getBytes(), all = new byte[8 + 5 + m.length];
+        System.arraycopy("QSSLS/1\n".getBytes(), 0, all, 0, 8);
+        all[11] = (byte) (1 + m.length); all[12] = 1;
+        System.arraycopy(m, 0, all, 13, m.length);
+        for (int i = 0; i < all.length; i += 7) w.sendBinary(java.nio.ByteBuffer.wrap(all, i, Math.min(7, all.length - i)), i + 7 >= all.length).get();
+        return got.get(5, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     /** 模拟远距离线路：每个方向延迟 ms 毫秒，不限带宽。 */

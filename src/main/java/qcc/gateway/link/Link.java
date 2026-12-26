@@ -31,6 +31,9 @@ public final class Link implements Closeable {
     /** 同一通道换上已知的来源 IP（沿用已缓冲的输入）。 */
     public Link(SocketChannel ch, DataInputStream in, String ip) { this.ch = ch; this.ip = ip; this.in = in; this.out = Channels.newOutputStream(ch); }
 
+    /** 在同一通道上换一层承载（WebSocket）。 */
+    Link(SocketChannel ch, DataInputStream in, OutputStream out, String ip) { this.ch = ch; this.in = in; this.out = out; this.ip = ip; }
+
     /** ms 之后关闭本通道；完成后对返回值 cancel(false)。 */
     public ScheduledFuture<?> deadline(long ms) { return TIMER.schedule(this::close, ms, TimeUnit.MILLISECONDS); }
 
