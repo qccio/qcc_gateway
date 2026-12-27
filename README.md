@@ -1,6 +1,6 @@
 # Qcc_Gateway
 
-Post-quantum remote administration for Linux servers. A replacement for day-to-day SSH: terminal, files and port forwarding over **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM** (QCC-SSL). Client: [qcc_term](https://github.com/yikeba/qcc_term).
+Post-quantum remote administration for Linux servers. A replacement for day-to-day SSH: terminal, files and port forwarding over **ML-KEM-1024 + ML-DSA-87 + AES-256-GCM** (QCC-SSL). Client: [qcc_term](https://github.com/qccio/qcc_term).
 
 用后量子加密管理 Linux 服务器，日常替代 SSH：终端、文件、端口转发。客户端是 Qcc_term。
 
@@ -45,6 +45,16 @@ Qcc_term → 网关设置 → 端口映射，把只监听 127.0.0.1 的网站放
 
 浏览器插件不能直接使用 TCP，所以网站端口同时接受 WebSocket（路径 `/qssl`），里面仍然是完整的 QCC-SSL。管理端口 9443 不接受 WebSocket。
 
+## 中转 / Relay
+
+让这台服务器替别人连接另一台 Qcc_Gateway，例如只有 IPv4 的电脑访问只有 IPv6 的服务器。默认关闭；在 Qcc_term → 网关设置 → 中转 里选择“只允许名单”或“对外开放”，两种都必须用证书登录。
+
+- 客户端与目标在中转流里直接握手，中转只看到密文，也冒充不了目标。
+- 双向逐帧核对 QCC-SSL 格式；目标没有以 QCC-SSL 应答之前，最多只送出一条握手消息。不能当普通代理使用。
+- 不连接本机、内网和 1024 以下的端口。内网目标需要写进 `allowTargets`。
+- 每张证书最多 16 条连接、每分钟 60 次、默认 20 Mbps。
+- 目标看到的来源 IP 是中转服务器。它若因登录失败过多被目标封锁，经同一中转的其他人也会受影响，所以公共中转与自用中转最好分开。
+
 ## 数据来源 / Attribution
 
 登录记录与邮件里的国家由离线数据判断：[IP Geolocation by DB-IP](https://db-ip.com)（CC BY 4.0）。
@@ -66,7 +76,7 @@ Qcc_term → 网关设置 → 端口映射，把只监听 127.0.0.1 的网站放
 ./gradlew jar
 bash deploy/pack.sh
 ```
-正式版由 GitHub Actions 打包：推送标签 `v版本号`（与 `Release.VERSION` 一致）即自动发布。
+正式版由发布者在自己的电脑上编译、签名并上传：`bash deploy/release.sh`。发布者地址 `QXwepeSPEVNS4F22QL4xKTMgDyv8cwode8`。GitHub Actions 只负责编译和自检，不发布。
 
 自己编译的版本用 `qccgw upgrade --unsigned 安装包` 安装。测试：`java -cp build/libs/qcc_gateway.jar qcc.gateway.test.GatewaySelfTest`。
 

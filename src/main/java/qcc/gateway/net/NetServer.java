@@ -38,6 +38,7 @@ public final class NetServer implements Handshake.Auth {
     private final String adminId;
     private final Path adminSock;
     private final Handshake.Resumes resumes;
+    private final Relay relay;
     private final Map<String, Integer> pending = new ConcurrentHashMap<>(), admins = new ConcurrentHashMap<>();
     private final AtomicInteger all = new AtomicInteger(), nodes = new AtomicInteger(), adminCount = new AtomicInteger();
     private final Map<Handshake.Accepted, Boolean> live = new ConcurrentHashMap<>();
@@ -45,6 +46,7 @@ public final class NetServer implements Handshake.Auth {
     public NetServer(GatewayConfig cfg, Handshake.Identity me, String adminId, Path adminSock) {
         this.cfg = cfg; this.me = me; this.adminId = adminId; this.adminSock = adminSock;
         this.resumes = new Handshake.Resumes(cfg.sessionResume);
+        this.relay = new Relay(cfg);
     }
 
     /** 阻塞。 */
@@ -52,7 +54,7 @@ public final class NetServer implements Handshake.Auth {
         ServerSocketChannel srv = ServerSocketChannel.open();
         srv.setOption(StandardSocketOptions.SO_REUSEADDR, true);
         srv.bind(new InetSocketAddress(cfg.bind, cfg.port), 512);
-        log.info("监听 " + cfg.bind + ":" + cfg.port + "，转发目标：" + (cfg.targets.isEmpty() ? "无" : String.join(", ", cfg.targets.keySet())));
+        log.info("监听 " + cfg.bind + ":" + cfg.port + "，转发目标：" + (cfg.targets.isEmpty() ? "无" : String.join(", ", cfg.targets.keySet())) + "，中转：" + switch (cfg.relayMode) { case "open" -> "开放"; case "list" -> "名单 " + cfg.relayAccess.size() + " 个"; default -> "关闭"; });
         Thread.ofPlatform().daemon(true).name("expire").start(this::expire);
         if (cfg.targets.values().stream().anyMatch(t -> t.listen() != 0)) Thread.ofPlatform().daemon(true).name("map").start(this::maps);
         accept(srv, null);
@@ -92,7 +94,7 @@ public final class NetServer implements Handshake.Auth {
         }
     }
 
-    private static List<InetAddress> addresses() {
+    static List<InetAddress> addresses() {
         try {
             return java.net.NetworkInterface.networkInterfaces().filter(n -> { try { return n.isUp() && !n.isLoopback(); } catch (java.net.SocketException e) { return false; } })
                     .flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> !a.isLinkLocalAddress() && !a.isLoopbackAddress()).toList();
@@ -186,6 +188,12 @@ public final class NetServer implements Handshake.Auth {
     }
 
     private void open(Stream s, Map<String, Object> req, Handshake.Principal p, Target only) throws Exception {
+        if (only == null && "relay".equals(req.get("kind"))) {
+            Stream.only(req, Set.of("kind", "host", "port"));
+            if (!(req.get("host") instanceof String h) || !(req.get("port") instanceof Long port)) throw new Err(Err.BAD_MESSAGE, "缺少中转地址");
+            relay.open(s, p.addr(), h, port);
+            return;
+        }
         Stream.only(req, Set.of("kind", "target"));
         Target t = req.get("target") instanceof String n ? cfg.targets.get(n) : req.get("target") == null ? only : null;
         if (only != null && t != only) t = null;
@@ -205,10 +213,14 @@ public final class NetServer implements Handshake.Auth {
         @Override public boolean still(Handshake.Principal p) { return NetServer.this.still(p); }
     }
 
-    @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) { return grant(cfg.targets.values(), addr, device, ttl, ip); }
+    @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) { return relay.allowed(addr) ? grant(addr, device, ttl, ip) : grant(cfg.targets.values(), addr, device, ttl, ip); }
 
     private Handshake.Principal grant(java.util.Collection<Target> list, String addr, String device, long ttl, String ip) {
         if (list.stream().noneMatch(t -> t.access().isEmpty() || (addr != null && t.access().contains(addr)))) return null;
+        return grant(addr, device, ttl, ip);
+    }
+
+    private Handshake.Principal grant(String addr, String device, long ttl, String ip) {
         long min = Math.min(cfg.sessionMaxMinutes, ttl > 0 ? ttl : cfg.sessionMaxMinutes);
         return new Handshake.Principal(addr, "", List.of(), device, ip, System.currentTimeMillis() + min * 60_000);
     }

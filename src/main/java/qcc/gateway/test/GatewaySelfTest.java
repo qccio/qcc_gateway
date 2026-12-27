@@ -242,6 +242,8 @@ public final class GatewaySelfTest {
 
         System.out.println("11. 端口映射与国家");
         maps(Files.createTempDirectory(home, "map"));
+        System.out.println("12. 中转");
+        relays(Files.createTempDirectory(home, "rl"));
         System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
     }
@@ -304,9 +306,15 @@ public final class GatewaySelfTest {
         ok("添加端口映射", reloads[0] == 1 && Files.readString(conf).contains("# 我的注释") && GatewayConfig.load(conf).targets.get("web").listen() == 9111 && String.valueOf(c.manage("maps")).contains("name=web"));
         ok("同名、注入、坏名单被拒绝，配置不变", code(() -> c.manage("map.set", m1, w, adm.addr())) == Err.IO && code(() -> c.manage("map.set", m1.replace("true}", "false}").replace("public", "Qbad"), w, adm.addr())) == Err.IO
                 && code(() -> c.manage("map.set", m1.replace("true}", "false}").replace("\"site\":\"\"", "\"site\":\"a\\nport=1\""), w, adm.addr())) == Err.IO && GatewayConfig.load(conf).targets.get("web").access().isEmpty());
-        c.manage("map.del", "{\"name\":\"web\"}", w, adm.addr());
+        String rl = "{\"mode\":\"list\",\"access\":\"" + w.addr() + "\",\"mbps\":50}";
+        c.manage("relay.set", rl, w, adm.addr());
         until(() -> reloads[0] == 2);
-        ok("删除端口映射", reloads[0] == 2 && GatewayConfig.load(conf).targets.isEmpty());
+        ok("中转设置：保存、读取；空名单与注入被拒绝", c.manage("relay").get("mode").equals("list") && c.manage("overview").get("relay").equals("list") && GatewayConfig.load(conf).relayMbps == 50 && Files.readString(conf).contains("# 我的注释")
+                && code(() -> c.manage("relay.set", "{\"mode\":\"list\",\"access\":\"\",\"mbps\":1}", w, adm.addr())) == Err.IO && code(() -> c.manage("relay.set", "{\"mode\":\"open\\nport=1\",\"access\":\"\",\"mbps\":1}", w, adm.addr())) == Err.IO
+                && GatewayConfig.load(conf).targets.size() == 1);
+        c.manage("map.del", "{\"name\":\"web\"}", w, adm.addr());
+        until(() -> reloads[0] == 3);
+        ok("删除端口映射", reloads[0] == 3 && GatewayConfig.load(conf).targets.isEmpty());
         try (var t = new java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))) {
             ok("端口与程序对应", qcc.gateway.admin.Inspect.ports().stream().anyMatch(p -> p.port() == t.getLocalPort() && p.scope().equals("local") && p.pid() == ProcessHandle.current().pid() && p.program().startsWith("qcc.gateway")));
         }
@@ -364,6 +372,86 @@ public final class GatewaySelfTest {
         ok("端口冲突、低端口被拒绝", bad("port=9443\ntarget.a=tcp://127.0.0.1:1\ntarget.a.access=public\ntarget.a.port=9443\n") && bad("target.a=tcp://127.0.0.1:1\ntarget.a.access=public\ntarget.a.port=443\n")
                 && bad("target.a.port=5000\n"));
         web.stop(0);
+    }
+
+    static void relays(Path h) throws Exception {
+        String nic = java.net.NetworkInterface.networkInterfaces().filter(n -> { try { return n.isUp() && !n.isLoopback(); } catch (IOException e) { return false; } })
+                .flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> a instanceof java.net.Inet4Address).map(InetAddress::getHostAddress).findFirst().orElse(null);
+        ok("配置：默认关闭；名单不能为空；模式写错拒绝启动", GatewayConfig.parse("", h.toString()).relayMode.equals("off") && bad("relay.mode=list") && bad("relay.mode=all") && bad("relay.mode=list\nrelay.access=Qbad"));
+        if (nic == null) { System.out.println("  跳过：没有非回环网卡"); return; }
+        InetAddress na = InetAddress.getByName(nic);
+        Handshake.Identity N = GwClient.identity(MlDsa87.generate()), T = GwClient.identity(MlDsa87.generate()), W = GwClient.identity(MlDsa87.generate()), X = GwClient.identity(MlDsa87.generate());
+        ServerSocket db = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")), junk = new ServerSocket(0, 50, na), hidden = new ServerSocket(0, 50, na), quiet = new ServerSocket(0, 50, na);
+        Thread.ofPlatform().daemon(true).start(() -> echo(db));
+        ByteArrayOutputStream got = new ByteArrayOutputStream();
+        Thread.ofPlatform().daemon(true).start(() -> { while (true) try { Socket k = junk.accept(); Thread.ofVirtual().start(() -> { try (k) { k.getOutputStream().write("220 smtp ready\r\n".getBytes()); k.setSoTimeout(1500); int c; while ((c = k.getInputStream().read()) >= 0) synchronized (got) { got.write(c); } } catch (IOException ignored) { } }); } catch (IOException e) { return; } });
+        int tp = free(), open = free(), list = free(), off = free();
+        run(h, "port=" + tp + "\ntarget.db=tcp://127.0.0.1:" + db.getLocalPort() + "\ntarget.db.access=" + W.addr() + "\n", T);
+        String allow = "allowTargets=" + nic + ":" + tp + "," + nic + ":" + junk.getLocalPort() + "," + nic + ":" + quiet.getLocalPort() + ",127.0.0.1:" + db.getLocalPort() + "\n";
+        run(h, "port=" + open + "\nrelay.mode=open\nrelay.mbps=0\n" + allow, N);
+        run(h, "port=" + list + "\nrelay.mode=list\nrelay.mbps=8\nrelay.access=" + W.addr() + "\n" + allow, N);
+        run(h, "port=" + off + "\ntarget.db=tcp://127.0.0.1:" + db.getLocalPort() + "\ntarget.db.access=public\n" + allow, N);
+        Thread.sleep(500);
+        ok("开放模式：匿名不能登录，任何证书可以", code(() -> nodeLogin(open, N, null)) == 4 && code(() -> nodeLogin(open, N, X)) == 0);
+        ok("名单模式：不在名单里的证书不能登录", code(() -> nodeLogin(list, N, X)) == 4 && code(() -> nodeLogin(list, N, W)) == 0);
+        ok("关闭时拒绝中转", code(() -> hop(nodeLogin(off, N, W), nic, tp)) == 12);
+        GwClient r = nodeLogin(open, N, W);
+        Socket k = local(hop(r, nic, tp));
+        GwClient in = GwClient.login(GwClient.dial("127.0.0.1", k.getLocalPort(), null), T.addr(), W, 0, "t");
+        byte[] big = new byte[20 << 20];
+        new Random(2).nextBytes(big);
+        Stream t = in.target("tcp", "db");
+        long t0 = System.nanoTime();
+        Thread.ofPlatform().start(() -> { try { t.write(big); t.eof(); } catch (IOException e) { e.printStackTrace(); } });
+        boolean eq = Arrays.equals(big, GwClient.all(t));
+        ok("经中转与目标直接握手，20 MB 往返一致（" + (long) (20.97e9 / (System.nanoTime() - t0)) + " MB/s）", eq);
+        ok("中转服务器冒充不了目标", code(() -> GwClient.login(GwClient.dial("127.0.0.1", local(hop(r, nic, tp)).getLocalPort(), null), N.addr(), W, 0, "t")) == Err.UNKNOWN_ID);
+        ok("不能中转到本机、内网、低端口、怪地址", code(() -> hop(r, "127.0.0.1", db.getLocalPort())) == 12 && code(() -> hop(r, "localhost", db.getLocalPort())) == 12 && code(() -> hop(r, "::1", 5000)) == 12
+                && code(() -> hop(r, nic, hidden.getLocalPort())) == 12 && code(() -> hop(r, "169.254.169.254", 8080)) == 12 && code(() -> hop(r, "::ffff:127.0.0.1", 5000)) == 12
+                && code(() -> hop(r, "2002:7f00:1::1", 5000)) == 12 && code(() -> hop(r, "fd00::1", 5000)) == 12 && code(() -> hop(r, "8.8.8.8", 443)) == 5 && code(() -> hop(r, "a/b", 5000)) == 5);
+        Stream j = hop(r, nic, junk.getLocalPort());
+        // 对方可能已经先断开，写入报错也属于预期
+        code(() -> { j.write("QSSLS/1\n".getBytes()); j.write(qcc.auth.ssl.QsslStream.outer(1, "{}".getBytes())); j.write(qcc.auth.ssl.QsslStream.outer(16, "MAIL FROM:<spam>".getBytes())); });
+        int jc = code(() -> GwClient.all(j));
+        Stream raw = hop(r, nic, junk.getLocalPort());
+        code(() -> raw.write("EHLO spam\r\nMAIL FROM:<x>\r\n".getBytes()));
+        code(() -> GwClient.all(raw));
+        Thread.sleep(300);
+        String g; synchronized (got) { g = got.toString(StandardCharsets.ISO_8859_1); }
+        ok("目标不是 QCC-SSL 时断开，除一条握手消息外什么都送不出去", jc == 17 && !g.contains("spam") && !g.contains("EHLO"));
+        List<Stream> many = new ArrayList<>();
+        GwClient m = nodeLogin(open, N, X);
+        int c = 0;
+        for (int i = 0; i < 20 && c == 0; i++) c = code(() -> many.add(hop(m, nic, quiet.getLocalPort())));
+        ok("同一证书最多 16 条（" + many.size() + "）", c == Err.LIMIT && many.size() == 16);
+        GwClient lr = nodeLogin(list, N, W);
+        GwClient li = GwClient.login(GwClient.dial("127.0.0.1", local(hop(lr, nic, tp)).getLocalPort(), null), T.addr(), W, 0, "t");
+        Stream lt = li.target("tcp", "db");
+        byte[] part = Arrays.copyOf(big, 2 << 20);
+        long l0 = System.nanoTime();
+        Thread.ofPlatform().start(() -> { try { lt.write(part); lt.eof(); } catch (IOException e) { e.printStackTrace(); } });
+        boolean same = Arrays.equals(part, GwClient.all(lt));
+        double mbps = 2 * part.length * 8 / 1e6 / ((System.nanoTime() - l0) / 1e9);
+        ok(String.format("限速 8 Mbps，实测 %.1f", mbps), same && mbps < 11 && mbps > 4);
+        r.close();
+        ok("中转断开后，里面的连接随之断开", code(() -> { Thread.sleep(500); in.target("tcp", "db"); }) != 0);
+    }
+
+    static void run(Path h, String text, Handshake.Identity n) throws IOException {
+        var s = new NetServer(GatewayConfig.parse(text, h.toString()), n, "Qnone", h.resolve("none"));
+        Thread.ofPlatform().daemon(true).start(() -> { try { s.run(); } catch (IOException e) { e.printStackTrace(); } });
+    }
+
+    static Stream hop(GwClient c, String host, int port) throws IOException { return c.conn().open(Stream.map("kind", "relay", "host", host, "port", (long) port)); }
+
+    /** 把中转流接到一个本机端口，让 Java 客户端在里面再握手一次。返回的 Socket 只用来取端口号。 */
+    static Socket local(Stream s) throws IOException {
+        ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        Thread.ofPlatform().daemon(true).start(() -> { try (Socket k = ss.accept()) {
+            Thread.ofVirtual().start(() -> { try { byte[] b = new byte[16384]; int n; while ((n = k.getInputStream().read(b)) >= 0) s.write(b, 0, n); s.eof(); } catch (IOException ignored) { } });
+            byte[] b; while ((b = s.read()) != null) k.getOutputStream().write(b);
+        } catch (IOException ignored) { } });
+        return new Socket() { @Override public int getLocalPort() { return ss.getLocalPort(); } };
     }
 
     static void mail(Path h) throws Exception {

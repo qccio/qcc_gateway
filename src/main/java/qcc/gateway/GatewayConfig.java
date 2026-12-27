@@ -38,6 +38,11 @@ public final class GatewayConfig {
     /** 转发允许的内网目标（本机总是允许）：ip:port，逗号分隔。 */
     public String allowTargets = "";
     public int maxConnections = 2000;
+    /** 中转（替别人连接另一台服务器）：off 关闭；list 只允许 relay.access 里的证书；open 任何证书都可以。 */
+    public String relayMode = "off";
+    public List<String> relayAccess = List.of();
+    /** 每个证书的中转带宽上限（Mbps），0 = 不限。 */
+    public int relayMbps = 20;
     /** 写给应用的 X-Forwarded-Proto。应用靠它判断“是否安全连接”（安全 Cookie、跳转地址）时改为 https。 */
     public String forwardedProto = "qssl";
 
@@ -78,6 +83,9 @@ public final class GatewayConfig {
                     case "session.recheckSeconds" -> c.recheckSeconds = num(k, v, 5, 3600);
                     case "allowTargets" -> c.allowTargets = v;
                     case "http.forwardedProto" -> { if (!v.equals("qssl") && !v.equals("https")) throw new IllegalArgumentException(k + " 只能是 qssl 或 https"); c.forwardedProto = v; }
+                    case "relay.mode" -> { if (!List.of("off", "list", "open").contains(v)) throw new IllegalArgumentException(k + " 只能是 off、list 或 open"); c.relayMode = v; }
+                    case "relay.access" -> { c.relayAccess = split(v); for (String x : c.relayAccess) if (!qcc.auth.crypto.QccAddress.isValid(x)) throw new IllegalArgumentException(k + " 地址无效：" + x); }
+                    case "relay.mbps" -> c.relayMbps = num(k, v, 0, 10_000);
                     case "maxConnections" -> c.maxConnections = num(k, v, 10, 100_000);
                     default -> {
                         if (k.matches("target\\.[a-z0-9-]{1,32}")) url.put(k.substring(7), v);
@@ -91,6 +99,7 @@ public final class GatewayConfig {
             for (String n : acc.keySet()) if (!url.containsKey(n)) throw new IllegalArgumentException("target." + n + ".access 没有对应的 target." + n);
             for (Map<String, String> m : List.of(lis, site)) for (String n : m.keySet()) if (!url.containsKey(n)) throw new IllegalArgumentException("target." + n + " 没有写目标地址");
             url.forEach((n, v) -> c.targets.put(n, target(c, n, v, acc.get(n), lis.getOrDefault(n, ""), site.getOrDefault(n, ""))));
+            if (c.relayMode.equals("list") && c.relayAccess.isEmpty()) throw new IllegalArgumentException("按名单中转时，至少要有一个证书地址");
             java.util.Set<Integer> used = new java.util.HashSet<>(List.of(c.port));
             for (Target t : c.targets.values()) if (t.listen != 0 && !used.add(t.listen)) throw new IllegalArgumentException("对外端口 " + t.listen + " 重复，或与网关端口相同");
         }
@@ -117,9 +126,12 @@ public final class GatewayConfig {
     }
 
     /** 在配置文本里替换（lines 非空）或删除一个转发目标，其余内容与注释不动。 */
-    public static String edit(String text, String name, List<String> lines) {
+    public static String edit(String text, String name, List<String> lines) { return replace(text, "target\\." + java.util.regex.Pattern.quote(name) + "(\\.(access|port|host))?", lines); }
+
+    /** 替换名称匹配 keys 的配置行。 */
+    public static String replace(String text, String keys, List<String> lines) {
         StringBuilder b = new StringBuilder();
-        for (String l : text.split("\\R", -1)) if (!l.matches("\\s*target\\." + java.util.regex.Pattern.quote(name) + "(\\.(access|port|host))?\\s*[=:].*")) b.append(l).append('\n');
+        for (String l : text.split("\\R", -1)) if (!l.matches("\\s*(?:" + keys + ")\\s*[=:].*")) b.append(l).append('\n');
         String r = b.toString().stripTrailing() + "\n";
         return lines.isEmpty() ? r : r + String.join("\n", lines) + "\n";
     }

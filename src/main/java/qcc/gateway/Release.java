@@ -33,11 +33,12 @@ import java.util.Map;
  * 发布者（离线电脑，密钥文件放 U 盘）：
  *   java -cp qcc_gateway.jar qcc.gateway.Release keygen release.key       生成发布密钥，显示地址
  *   java -cp qcc_gateway.jar qcc.gateway.Release sign release.key 文件…   为安装包签名
+ * 平时用 deploy/release.sh 一次完成编译、签名和发布。
  */
 public final class Release {
-    public static final String PRODUCT = "qcc_gateway", VERSION = "0.6.0";
+    public static final String PRODUCT = "qcc_gateway", VERSION = "0.7.0";
     /** 发布者地址。自己编译、自己发布时换成自己的；为空时不接受任何签名。 */
-    public static final String ADDRESS = "";
+    public static final String ADDRESS = "QXwepeSPEVNS4F22QL4xKTMgDyv8cwode8";
     private static final int ITER = 600_000;
 
     public record Info(String version, String file, String sha256) {}
@@ -87,7 +88,10 @@ public final class Release {
             byte[] k = open(Path.of(a[1]), password("密钥密码: "));
             for (int i = 2; i < a.length; i++) System.out.println("已签名 " + sign(k, Path.of(a[i])));
             Arrays.fill(k, (byte) 0);
-        } else { System.err.println("用法：Release keygen <密钥文件> | sign <密钥文件> <安装包>…"); System.exit(2); }
+        } else if (a.length >= 2 && a[0].equals("verify")) {
+            for (int i = 1; i < a.length; i++) try { Info x = verify(Path.of(a[i])); System.out.println("签名有效 " + x.version + "  " + x.file); }
+            catch (IOException | RuntimeException e) { System.err.println(a[i] + "：" + e.getMessage()); System.exit(1); }
+        } else { System.err.println("用法：Release keygen <密钥文件> | sign <密钥文件> <安装包>… | verify <安装包>…"); System.exit(2); }
     }
 
     private static char[] password(String prompt) {

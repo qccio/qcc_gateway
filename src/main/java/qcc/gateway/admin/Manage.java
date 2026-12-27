@@ -42,7 +42,7 @@ public final class Manage {
     /** file = 配置文件；reload = 让新的端口映射生效。 */
     public void enable(Path file, Reload reload) { this.file = file; this.reload = reload; }
 
-    static final Set<String> READ = Set.of("overview", "mail", "events", "maps"), WRITE = Set.of("map.set", "map.del", "mail.login", "mail.set", "mail.test", "mail.off");
+    static final Set<String> READ = Set.of("overview", "mail", "events", "maps", "relay"), WRITE = Set.of("map.set", "map.del", "relay.set", "mail.login", "mail.set", "mail.test", "mail.off");
     private final GatewayConfig cfg;
     private final String adminId;
     private final Access access;
@@ -63,7 +63,7 @@ public final class Manage {
         if (!access.allowed(p.addr(), "root")) throw new Err(Err.PERMISSION, "只有可以使用 root 的证书才能查看和修改网关设置");
         String op = String.valueOf(q.get("op"));
         if (READ.contains(op)) {
-            byte[] b = Json.write(switch (op) { case "overview" -> overview(); case "mail" -> mail(); case "maps" -> maps(); default -> events(); }).getBytes(StandardCharsets.UTF_8);
+            byte[] b = Json.write(switch (op) { case "overview" -> overview(); case "mail" -> mail(); case "maps" -> maps(); case "relay" -> relay(); default -> events(); }).getBytes(StandardCharsets.UTF_8);
             s.opened("ok", true);
             s.write(b);
             s.eof();
@@ -86,15 +86,15 @@ public final class Manage {
             String done = change(op, StrictJson.parseObject(args.getBytes(StandardCharsets.UTF_8)), p);
             s.sendCtrl("ok", true, "msg", done);
             s.eof();
-            if (op.startsWith("map.")) Thread.ofVirtual().start(() -> {               // 先让客户端收到结果
-                try { Thread.sleep(500); reload.run(); } catch (Exception e) { audit.write("config.warn", "detail", "新的端口映射没有生效：" + e.getMessage()); }
+            if (op.startsWith("map.") || op.equals("relay.set")) Thread.ofVirtual().start(() -> {               // 先让客户端收到结果
+                try { Thread.sleep(500); reload.run(); } catch (Exception e) { audit.write("config.warn", "detail", "新的设置没有生效：" + e.getMessage()); }
             });
         } catch (Err e) { throw e; } catch (Exception e) { throw new Err(Err.IO, e.getMessage() == null ? e.toString() : e.getMessage()); }
     }
 
     // ═══ 读取 ═════════════════════════════════════════════════════
 
-    private Map<String, Object> overview() {
+    private Map<String, Object> overview() throws IOException {
         Path home = cfg.path("");
         Map<String, Object> m = Inspect.system(home);
         m.put("version", Release.VERSION);
@@ -103,6 +103,7 @@ public final class Manage {
         m.put("keys", (long) access.list().size());
         m.put("boot", Inspect.bootEnabled());
         m.put("ssh", Inspect.ssh());
+        m.put("relay", (file == null ? cfg : GatewayConfig.load(file)).relayMode);
         m.put("ports", Inspect.portMaps(cfg.port));
         long bad;
         try { bad = Audit.verify(home.resolve("audit.log")); } catch (IOException | RuntimeException e) { bad = -1; }
@@ -138,7 +139,7 @@ public final class Manage {
                 String ev = String.valueOf(e.get("event"));
                 if (ev.startsWith("login.") || ev.startsWith("keys.") || ev.startsWith("config") || Set.of("revoked", "start", "stop", "net.exit", "audit.broken").contains(ev)) {
                     e.remove("prev");
-                    if (e.get("ip") instanceof String ip) e.put("country", Geo.country(ip));
+                    if (e.get("ip") instanceof String ip) { e.put("country", Geo.country(ip)); e.put("cc", Geo.code(ip)); }
                     out.add(e);
                 }
             } catch (RuntimeException ignored) { }
@@ -196,6 +197,28 @@ public final class Manage {
         return r;
     }
 
+    // ═══ 中转 ═════════════════════════════════════════════════════
+
+    private Map<String, Object> relay() throws IOException {
+        GatewayConfig c = file == null ? cfg : GatewayConfig.load(file);
+        return Stream.map("mode", c.relayMode, "access", String.join(",", c.relayAccess), "mbps", (long) c.relayMbps, "port", (long) c.port);
+    }
+
+    private String relay(Map<String, Object> a, Handshake.Principal p) throws Exception {
+        if (file == null) throw new IllegalStateException("现在不能修改中转设置");
+        Stream.only(a, Set.of("mode", "access", "mbps"));
+        String mode = str(a, "mode"), acc = str(a, "access").strip(), text = Files.exists(file) ? Files.readString(file) : "", old = text;
+        if (!mode.matches("[a-z]{1,8}") || !acc.matches("[0-9A-Za-z, ]*")) throw new IllegalArgumentException("含有不允许的字符");
+        List<String> l = new ArrayList<>(List.of("relay.mode=" + mode, "relay.mbps=" + num(a, "mbps")));
+        if (!acc.isEmpty()) l.add("relay.access=" + String.join(",", GatewayConfig.split(acc)));
+        text = GatewayConfig.replace(text, "relay\\.(mode|access|mbps)", l);
+        GatewayConfig c = GatewayConfig.parse(text, cfg.home);
+        if (text.equals(old)) return "没有变化";
+        Notifier.write(file, text);
+        audit.write("config", "addr", p.addr(), "name", p.name(), "ip", p.ip(), "detail", switch (mode) { case "open" -> "中转：对所有证书开放"; case "list" -> "中转：只允许 " + c.relayAccess.size() + " 个证书"; default -> "中转：关闭"; });
+        return "已保存";
+    }
+
     /** 本机防火墙开着时放行新端口；服务商后台的防火墙只能由用户处理。 */
     private static String firewall(int port) {
         if (Inspect.run("ufw", "status").contains("Status: active")) { Inspect.run("ufw", "allow", port + "/tcp"); return "，已在 ufw 放行 " + port; }
@@ -217,6 +240,7 @@ public final class Manage {
         try { old = Notifier.settings(home); } catch (RuntimeException ignored) { }          // 原配置写错时允许重新设置
         switch (op) {
             case "map.set", "map.del" -> { return map(op, a, p); }
+            case "relay.set" -> { return relay(a, p); }
             case "mail.test" -> {
                 Stream.only(a, Set.of());
                 Notifier.test(home, adminId, opener);

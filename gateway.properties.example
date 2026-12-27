@@ -34,3 +34,9 @@ session.recheckSeconds=60
 # 写给应用的 X-Forwarded-Proto：qssl 或 https
 http.forwardedProto=qssl
 maxConnections=2000
+
+# ── 中转 ── 替别人连接另一台 QCC-SSL 服务器：off 关闭；list 只允许名单；open 任何证书
+relay.mode=off
+#relay.access=Q…,Q…
+# 每张证书的带宽上限（Mbps），0 = 不限
+relay.mbps=20
