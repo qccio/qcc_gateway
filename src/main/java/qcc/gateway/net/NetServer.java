@@ -92,14 +92,17 @@ public final class NetServer implements Handshake.Auth {
     private final Map<String, Bucket> hellos = new ConcurrentHashMap<>();
 
     /** 握手频率：平均每秒 1 次，最多连续 60 次。每次握手都要做一次签名，不能让一个来源无限触发。 */
-    private boolean rate(String key) {
-        if (key.equals("127.0.0.1")) return true;
+    private boolean rate(String key) { return key.equals("127.0.0.1") || rate(key, HELLO_PER_MINUTE, HELLO_PER_MINUTE / 60_000.0); }
+
+    /** 所有陌生来源合计每秒的新握手次数：换很多 IP 一起来时，给维护者和已有连接留出 CPU。 */
+    public volatile int strangersPerSecond = 60 * Runtime.getRuntime().availableProcessors();
+
+    private boolean rate(String key, double max, double per) {
         long now = System.currentTimeMillis();
-        double per = HELLO_PER_MINUTE / 60_000.0;
         if (hellos.size() > 50_000) { hellos.values().removeIf(b -> now - b.at > 60_000); if (hellos.size() > 50_000) hellos.clear(); }
         boolean[] ok = {false};
         hellos.compute(key, (k, b) -> {
-            double n = b == null ? HELLO_PER_MINUTE : Math.min(HELLO_PER_MINUTE, b.left + (now - b.at) * per);
+            double n = b == null ? max : Math.min(max, b.left + (now - b.at) * per);
             ok[0] = n >= 1;
             return new Bucket(ok[0] ? n - 1 : n, now);
         });
@@ -199,6 +202,7 @@ public final class NetServer implements Handshake.Auth {
             // 被封锁的来源只能恢复已登录的会话（要出示上次会话的密钥）
             if (ban > 0 && first.type() != QsslStream.RESUME_HELLO) { Handshake.refuse(l, new Err(Err.LIMIT, Guard.text(ban), Math.max(1_000, ban - System.currentTimeMillis()))); return; }
             if (!rate(key)) { busy(l, first, "连接过于频繁，请稍后再试"); return; }
+            if (!known && first.type() == QsslStream.CLIENT_HELLO && !rate("*", 2.0 * strangersPerSecond, strangersPerSecond / 1000.0)) { busy(l, first, "节点繁忙"); return; }
             String id;
             try { id = Handshake.helloId(first); } catch (Err e) { Handshake.refuse(l, e); return; }
             if (only == null && id.equals(adminId)) {
@@ -319,8 +323,8 @@ public final class NetServer implements Handshake.Auth {
     }
 
     private Handshake.Principal grant(String addr, String device, long ttl, String ip) {
-        // 访客谁都能登录成功，所以只清除“没有完成的握手”；名单里的证书才清除全部
-        if (visitor(addr)) guard.clear("node", Link.ipKey(ip), Guard.Kind.PARTIAL); else guard.clear("node", Link.ipKey(ip), Guard.Kind.values());
+        // 名单里的证书才清除全部
+        if (visitor(addr)) guard.forgive("node", Link.ipKey(ip)); else guard.clear("node", Link.ipKey(ip), Guard.Kind.values());
         long min = Math.min(cfg.sessionMaxMinutes, ttl > 0 ? ttl : cfg.sessionMaxMinutes);
         return new Handshake.Principal(addr, "", List.of(), device, ip, System.currentTimeMillis() + min * 60_000);
     }

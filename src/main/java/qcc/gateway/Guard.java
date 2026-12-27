@@ -96,6 +96,12 @@ public final class Guard {
     /** 登录成功：同一来源之前的失败不再计。 */
     public void clear(String scope, String key, Kind... kinds) { for (Kind k : kinds) counts.remove(scope + k + key); }
 
+    /**
+     * 访客登录成功：只抵消一次“握手没有完成”，不清零。谁都能匿名登录，清零就等于随时可以重新计数；
+     * 完全不抵消，又会误封很多人共用的来源（手机网络里总有人中途断开）。
+     */
+    public void forgive(String scope, String key) { counts.computeIfPresent(scope + Kind.PARTIAL + key, (k, c) -> c.n <= 1 ? null : new Count(c.n - 1, c.since)); }
+
     /** 维护者登录成功过的来源：管理端为它预留名额。 */
     public void good(String key) {
         long now = System.currentTimeMillis();

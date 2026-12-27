@@ -335,6 +335,30 @@ public final class GatewaySelfTest {
         for (int i = 0; i < 70; i++) try { GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.5"), N.addr(), null, 0, null).close(); hello++; } catch (Err e) { if (e.code == Err.LIMIT) lim++; }
         ok("F1 每个来源每分钟约 60 次握手（放行 " + hello + "，拒绝 " + lim + "）", hello >= 60 && hello < 68 && lim > 0);
 
+        // 复测报告：用匿名登录抹掉“握手没有完成”的计数（9 次中断 + 1 次登录，循环）
+        int broken = 0;
+        for (int i = 0; i < 30 && s.guard.until("127.0.0.6") == 0; i++) {
+            try (Socket k = new Socket(lo, port, InetAddress.getByName("127.0.0.6"), 0)) { if (half(k, N.addr()) == 2) broken++; }
+            Thread.sleep(60);
+            if (i % 9 == 8) code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.6"), N.addr(), null, 0, null).close());
+        }
+        ok("复测绕过：穿插匿名登录仍会被封（第 " + broken + " 次中断）", s.guard.until("127.0.0.6") > 0 && broken <= 12);
+        for (int i = 0; i < 12; i++) {
+            try (Socket k = new Socket(lo, port, InetAddress.getByName("127.0.0.7"), 0)) { half(k, N.addr()); }
+            Thread.sleep(60);
+            code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.7"), N.addr(), null, 0, null).close());
+        }
+        ok("共用来源：有人中断、有人正常打开，不会误封", s.guard.until("127.0.0.7") == 0);
+
+        // 换很多 IP 一起来
+        int full = s.strangersPerSecond, in = 0, out = 0;
+        s.strangersPerSecond = 5;
+        s.guard.good("127.0.0.9");
+        for (int j = 30; j < 60; j++) { String ip = "127.0.0." + j; if (code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, ip), N.addr(), null, 0, null).close()) == 0) in++; else out++; }
+        ok("多个 IP 合计限速（放行 " + in + "，拒绝 " + out + "），维护者的来源不受影响", in >= 5 && out > 5 && code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.9"), N.addr(), null, 0, null).close()) == 0);
+        s.strangersPerSecond = full;
+        Thread.sleep(1_000);
+
         // F3：占住管理登录名额
         List<Socket> hold = new ArrayList<>();
         int got = 0;
