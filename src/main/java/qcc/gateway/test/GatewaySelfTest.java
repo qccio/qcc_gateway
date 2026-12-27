@@ -78,7 +78,12 @@ public final class GatewaySelfTest {
         catch (IOException e) { return; }
     }
 
-    public static void main(String[] a) throws Exception {
+    public static void main(String[] a) {
+        // 出现意外错误时也要退出，不能因为还有后台线程而一直等待
+        try { all(a); } catch (Throwable e) { System.out.println("  FAIL 意外中断"); e.printStackTrace(System.out); System.exit(1); }
+    }
+
+    static void all(String[] a) throws Exception {
         Path home = Files.createTempDirectory("gwself");
         InetAddress lo = InetAddress.getByName("127.0.0.1");
         ServerSocket web = new ServerSocket(0, 50, lo), db = new ServerSocket(0, 50, lo);
@@ -238,13 +243,15 @@ public final class GatewaySelfTest {
         mail(Files.createTempDirectory(home, "mail"));
 
         System.out.println("10. 网关设置（真实管理端，经 Unix 套接字）");
-        manage(Files.createTempDirectory(home, "mg"));
+        boolean linux = System.getProperty("os.name").startsWith("Linux");
+        // 管理端直接调用 Linux 系统功能；在 Mac 上发布时跳过，由 GitHub 的 Linux 环境补测
+        if (linux) manage(Files.createTempDirectory(home, "mg")); else System.out.println("  跳过：只能在 Linux 上运行");
 
         System.out.println("11. 端口映射与国家");
         maps(Files.createTempDirectory(home, "map"));
         System.out.println("12. 中转");
         relays(Files.createTempDirectory(home, "rl"));
-        System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：双进程启动、终端、文件管理）");
+        System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：" + (linux ? "" : "管理端设置、") + "双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
     }
 
@@ -321,6 +328,13 @@ public final class GatewaySelfTest {
         srv.stop();
     }
 
+    /** 一个本机能连上自己的非回环 IPv4 地址；VPN 等虚拟网卡可能不行，逐个试。没有 = null，跳过相关检查。 */
+    static String nic() throws IOException {
+        for (InetAddress a : java.net.NetworkInterface.networkInterfaces().flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> a instanceof java.net.Inet4Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()).toList())
+            try (ServerSocket s = new ServerSocket(0, 1, a); Socket k = new Socket()) { k.connect(s.getLocalSocketAddress(), 1000); return a.getHostAddress(); } catch (IOException ignored) { }
+        return null;
+    }
+
     static int free() throws IOException { try (var t = new java.net.ServerSocket(0)) { return t.getLocalPort(); } }
 
     static void maps(Path h) throws Exception {
@@ -331,8 +345,7 @@ public final class GatewaySelfTest {
         web.start();
         int app = web.getAddress().getPort(), main = free(), pub = free();
         Handshake.Identity node = GwClient.identity(MlDsa87.generate()), adm = GwClient.identity(MlDsa87.generate()), w = GwClient.identity(MlDsa87.generate());
-        String nic = java.net.NetworkInterface.networkInterfaces().filter(n -> { try { return n.isUp() && !n.isLoopback(); } catch (IOException e) { return false; } })
-                .flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> a instanceof java.net.Inet4Address).map(java.net.InetAddress::getHostAddress).findFirst().orElse(null);
+        String nic = nic();
         String text = "# 注释\nport=" + main + "\ntarget.site=http://127.0.0.1:" + app + "\ntarget.site.access=public\ntarget.site.port=" + pub + "\ntarget.site.host=safe.qccio.com\n"
                 + "target.same=http://127.0.0.1:" + app + "\ntarget.same.access=" + w.addr() + "\ntarget.same.port=" + app + "\n";
         GatewayConfig cfg = GatewayConfig.parse(text, h.toString());
@@ -375,8 +388,7 @@ public final class GatewaySelfTest {
     }
 
     static void relays(Path h) throws Exception {
-        String nic = java.net.NetworkInterface.networkInterfaces().filter(n -> { try { return n.isUp() && !n.isLoopback(); } catch (IOException e) { return false; } })
-                .flatMap(java.net.NetworkInterface::inetAddresses).filter(a -> a instanceof java.net.Inet4Address).map(InetAddress::getHostAddress).findFirst().orElse(null);
+        String nic = nic();
         ok("配置：默认关闭；名单不能为空；模式写错拒绝启动", GatewayConfig.parse("", h.toString()).relayMode.equals("off") && bad("relay.mode=list") && bad("relay.mode=all") && bad("relay.mode=list\nrelay.access=Qbad"));
         if (nic == null) { System.out.println("  跳过：没有非回环网卡"); return; }
         InetAddress na = InetAddress.getByName(nic);
@@ -513,7 +525,8 @@ public final class GatewaySelfTest {
     /** 经 WebSocket 发送前导与一个身份不存在的 ClientHello（拆成零碎的帧），返回对方外层帧的类型。 */
     static String ws(int port) throws Exception {
         var got = new java.util.concurrent.CompletableFuture<String>();
-        var w = java.net.http.HttpClient.newHttpClient().newWebSocketBuilder().buildAsync(java.net.URI.create("ws://127.0.0.1:" + port + "/qssl"), new java.net.http.WebSocket.Listener() {
+        var http = java.net.http.HttpClient.newHttpClient();
+        var w = http.newWebSocketBuilder().buildAsync(java.net.URI.create("ws://127.0.0.1:" + port + "/qssl"), new java.net.http.WebSocket.Listener() {
             @Override public java.util.concurrent.CompletionStage<?> onBinary(java.net.http.WebSocket s, java.nio.ByteBuffer b, boolean last) { if (b.remaining() > 4) got.complete((b.get(4) & 0xff) + ""); s.request(1); return null; }
         }).get();
         w.sendPing(java.nio.ByteBuffer.wrap(new byte[]{1, 2})).get();
@@ -522,7 +535,9 @@ public final class GatewaySelfTest {
         all[11] = (byte) (1 + m.length); all[12] = 1;
         System.arraycopy(m, 0, all, 13, m.length);
         for (int i = 0; i < all.length; i += 7) w.sendBinary(java.nio.ByteBuffer.wrap(all, i, Math.min(7, all.length - i)), i + 7 >= all.length).get();
-        return got.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        // 没有引用时 HttpClient 会被内存回收提前关闭，收不到回答
+        try { return got.get(5, java.util.concurrent.TimeUnit.SECONDS); }
+        finally { java.lang.ref.Reference.reachabilityFence(w); java.lang.ref.Reference.reachabilityFence(http); w.abort(); }
     }
 
     /** 模拟远距离线路：每个方向延迟 ms 毫秒，不限带宽。 */
