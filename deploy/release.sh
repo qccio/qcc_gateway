@@ -44,7 +44,7 @@ fi
 echo "== 编译和自检"
 rm -rf build/classes build/resources build/libs          # 保留 build/jre 里已下载的 Java
 bash gradlew -q jar
-java -cp $JAR qcc.gateway.test.GatewaySelfTest >build/selftest.log 2>&1 || { tail -30 build/selftest.log; die "自检没有通过"; }
+java -cp $JAR qcc.gateway.test.GatewaySelfTest >build/selftest.log 2>&1 || { grep FAIL build/selftest.log || tail -30 build/selftest.log; die "自检没有通过。完整记录：build/selftest.log"; }
 tail -1 build/selftest.log
 echo "== 打包（第一次要下载 Java，约 100 MB）"
 bash deploy/pack.sh

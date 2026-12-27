@@ -18,6 +18,9 @@ public final class Conn {
 
     static final long PING_AFTER = 20_000, DEAD_AFTER = 60_000;
     static final int MAX_STREAMS = 64;
+    /** 对方不读取时，最多替它排队多少条回应；处理流的线程最多多少个；一次发送最多卡多久。超过就断开。 */
+    static final int MAX_REPLIES = 32, MAX_HANDLERS = 2 * MAX_STREAMS;
+    static final long STALL_AFTER = 60_000;
 
     public final Link link;
     private final boolean server;
@@ -29,6 +32,8 @@ public final class Conn {
     private int lastPeer;                       // 只在读线程使用
     private volatile Opener opener;
     private volatile long lastRx = System.currentTimeMillis(), lastTx = lastRx;
+    private final AtomicInteger replies = new AtomicInteger(), handlers = new AtomicInteger();
+    private volatile long sending, lastStream = System.currentTimeMillis();      // sending = 正在进行的发送从何时开始，0 = 没有
     private volatile String reason;
     private volatile Err goaway;
     private volatile Runnable onClose;
@@ -44,6 +49,8 @@ public final class Conn {
     /** 对方发来的 GOAWAY（没有 = null）。 */
     public Err goaway() { return goaway; }
     public int openStreams() { return streams.size(); }
+    /** 多久没有打开过流（PING 不算）。 */
+    public long idleMs() { return streams.isEmpty() ? System.currentTimeMillis() - lastStream : 0; }
 
     // ═══ 发送 ═════════════════════════════════════════════════════
 
@@ -52,6 +59,7 @@ public final class Conn {
         else for (int i = 0; i < 50 && urgent.get() > 0; i++) Thread.onSpinWait();      // 有终端 / 控制帧在排队：让它先拿锁
         sendLock.lock();
         try {
+            sending = System.currentTimeMillis();
             if (tx.needRekey()) link.out.write(QsslStream.outer(QsslStream.RECORD, tx.seal(new QsslStream.Frame(QsslStream.REKEY, 0, new byte[0]), 0, null)));
             link.out.write(QsslStream.outer(QsslStream.RECORD, tx.seal(new QsslStream.Frame(type, stream, payload), pad, null)));
             lastTx = System.currentTimeMillis();
@@ -59,9 +67,16 @@ public final class Conn {
             close("发送失败：" + e.getMessage());
             throw e;
         } finally {
+            sending = 0;
             sendLock.unlock();
             if (first) urgent.decrementAndGet();
         }
+    }
+
+    /** 读线程与心跳不直接发送（双方都卡在发送时会互相等待），交给新线程；对方一直不读取时不能无限排队。 */
+    private void reply(int type, byte[] payload) {
+        if (replies.incrementAndGet() > MAX_REPLIES) { replies.decrementAndGet(); close("对方不读取回应"); return; }
+        Thread.ofVirtual().start(() -> { try { send(type, 0, payload, 0, true); } catch (IOException ignored) { } finally { replies.decrementAndGet(); } });
     }
 
     /** 通知对方后断开。 */
@@ -108,7 +123,7 @@ public final class Conn {
 
     void shrink(int n) { grown.addAndGet(-n); }
 
-    void remove(Stream s) { if (streams.remove(s.id, s)) shrink(s.extra()); }
+    void remove(Stream s) { if (streams.remove(s.id, s)) { lastStream = System.currentTimeMillis(); shrink(s.extra()); } }
 
     // ═══ 读循环 ═══════════════════════════════════════════════════
 
@@ -145,8 +160,7 @@ public final class Conn {
         switch (f.type()) {
             case QsslStream.PING -> {
                 if (f.payload().length != 8) throw new QsslStream.ProtocolException("PING 长度错误");
-                byte[] echo = f.payload();              // 读线程不直接发送：双方都卡在发送时会互相等待
-                Thread.ofVirtual().start(() -> { try { send(QsslStream.PONG, 0, echo, 0, true); } catch (IOException ignored) { } });
+                reply(QsslStream.PONG, f.payload());
             }
             case QsslStream.PONG, QsslStream.REKEY -> { }
             case QsslStream.GOAWAY -> {
@@ -178,15 +192,18 @@ public final class Conn {
         if (opener == null || (id & 1) != (server ? 1 : 0) || id <= lastPeer) throw new QsslStream.ProtocolException("OPEN 的流号 " + id + " 无效");
         lastPeer = id;
         Stream s = new Stream(this, id);
-        if (streams.size() >= MAX_STREAMS) { Thread.ofVirtual().start(() -> s.reset(Err.LIMIT, "并发流超过 " + MAX_STREAMS)); return; }
-        streams.put(id, s);
+        // 流结束后线程可能还卡在发送拒绝的回应：线程数单独限制
+        if (handlers.incrementAndGet() > MAX_HANDLERS) { handlers.decrementAndGet(); close("对方不读取回应"); return; }
+        boolean full = streams.size() >= MAX_STREAMS;
+        if (!full) streams.put(id, s);
         Thread.ofVirtual().name("stream-" + id).start(() -> {
-            try { opener.open(s, req); }
+            try { if (full) throw new Err(Err.LIMIT, "并发流超过 " + MAX_STREAMS); opener.open(s, req); }
             catch (Err e) { s.reset(e.code, e.getMessage()); }
             catch (IllegalArgumentException e) { s.reset(Err.BAD_MESSAGE, e.getMessage()); }
             catch (Stream.Reset e) { /* 对方已中止 */ }
             catch (IOException e) { s.reset(Err.IO, e.getMessage()); }
             catch (Throwable e) { s.reset(Err.IO, "内部错误"); new qcc.gateway.Log("连接").warn("流处理异常：" + e); }
+            finally { handlers.decrementAndGet(); }
         });
     }
 
@@ -196,9 +213,11 @@ public final class Conn {
 
     private void heartbeat() {
         long now = System.currentTimeMillis();
+        long since = sending;
         if (now - lastRx > DEAD_AFTER) close(DEAD_AFTER / 1000 + " 秒没有收到数据");
+        else if (since > 0 && now - since > STALL_AFTER) close(STALL_AFTER / 1000 + " 秒没有发出数据，对方不读取");
         else if (now - Math.min(lastTx, lastRx) > PING_AFTER)
-            Thread.ofVirtual().start(() -> { try { send(QsslStream.PING, 0, new byte[8], 0, true); } catch (IOException ignored) { } });
+            reply(QsslStream.PING, new byte[8]);
     }
 
     public void close(String why) {

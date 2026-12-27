@@ -29,6 +29,7 @@ curl -fsSL https://github.com/qccio/qcc_gateway/releases/latest/download/get.sh 
 | `qccgw upgrade` | 升级；新版本必须有发布者的 ML-DSA-87 签名，启动失败自动退回 |
 | `qccgw ssh off` → `confirm` | 关闭 SSH；10 分钟内没有从 Qcc_term 确认就自动恢复 |
 | `qccgw mail login` / `test` | 每次登录立即发邮件通报；用 Qmail 手机授权，见下 |
+| `qccgw blocked` / `unblock <IP 或 all>` | 查看被封锁的来源、解除封锁 |
 | `qccgw audit` | 核对审计日志的哈希链 |
 
 配置：`/var/lib/qccgateway/gateway.properties`（说明见 `gateway.properties.example`）。公钥：`/var/lib/qccgateway/authorized/`。
@@ -53,7 +54,7 @@ Qcc_term → 网关设置 → 端口映射，把只监听 127.0.0.1 的网站放
 - 双向逐帧核对 QCC-SSL 格式；目标没有以 QCC-SSL 应答之前，最多只送出一条握手消息。不能当普通代理使用。
 - 不连接本机、内网和 1024 以下的端口。内网目标需要写进 `allowTargets`。
 - 每张证书最多 16 条连接、每分钟 60 次、默认 20 Mbps。
-- 目标看到的来源 IP 是中转服务器。它若因登录失败过多被目标封锁，经同一中转的其他人也会受影响，所以公共中转与自用中转最好分开。
+- 目标看到的来源 IP 是中转服务器。它若因登录失败被目标封锁，经同一中转的其他人也会受影响，所以公共中转与自用中转最好分开。
 
 ## 数据来源 / Attribution
 
@@ -67,11 +68,26 @@ Qcc_term → 网关设置 → 端口映射，把只监听 127.0.0.1 的网站放
 - 文件操作由 Linux 内核按登录的用户判断权限。
 - 边界：拿到服务器 root 的攻击者能控制网关本身。
 
+### 来源封锁 / Blocking
+
+10 分钟内，同一来源（IPv6 按 /64）：
+
+| 行为 | 次数 | 处理 |
+|---|---|---|
+| 签名错误，或公钥与地址不符 | 3 | 封 1 小时，7 天内再犯封 24 小时 |
+| 证书未授权（登录、受限网站、中转名单） | 3 | 同上；每次失败都会告诉对方还剩几次 |
+| 握手到一半不继续 | 10 | 同上 |
+
+- 对管理端口和全部网站端口同时生效，重启后仍有效。已登录会话的断线恢复不受影响。
+- 同一办公室、手机网络或中转后面的人共用一个来源 IP，会一起被封。把自己封在外面时：换一个网络，或在服务器控制台执行 `qccgw unblock <IP>`。
+- 来源限制：每分钟 60 次握手；未登录完的管理连接 4 条（10 秒超时）；不在名单里的访客 64 条连接，5 分钟没有打开网页就断开。
+- 这些限制针对单个或少量来源。大规模分布式流量攻击需要机房或上游清洗。
+
 报告漏洞：dev@qccio.com
 
 ## 自己编译 / Build
 
-需要 JDK 25。`libs/qccauth.jar` 由 [qccauth](https://github.com/yikeba/qccauth) 编译得到。
+需要 JDK 25。`libs/qccauth.jar` 由 [qccauth](https://github.com/qccio/qccauth) 编译得到。
 ```bash
 ./gradlew jar
 bash deploy/pack.sh

@@ -212,13 +212,16 @@ public final class GatewaySelfTest {
         for (int i = 0; i < 8; i++) probe &= GwClient.probe("127.0.0.1", ap, A.addr());
         ok("本机连续自检 8 次不会被封锁", probe);
         ip[0] = "10.0.0.9";
-        for (int i = 0; i < 5; i++) code(() -> adminLogin(ap, A, X, 0));
-        ok("5 次失败后封锁该来源", code(() -> adminLogin(ap, A, X, 0)) == Err.LIMIT);
+        String[] say = new String[3];
+        for (int i = 0; i < 3; i++) try { adminLogin(ap, A, X, 0); } catch (Err e) { say[i] = e.getMessage(); }
+        ok("证书未授权：前两次提示剩余次数，第 3 次封锁 1 小时", say[0].equals("证书未授权，再失败 2 次将封锁来源 IP") && say[2].contains("60 分钟后解除") && code(() -> adminLogin(ap, A, X, 0)) == Err.LIMIT);
         List<Socket> idle = new ArrayList<>();
         for (int i = 0; i < 12; i++) idle.add(new Socket(lo, port));
         int closed = 0;
         for (Socket k : idle) { k.setSoTimeout(300); try { if (k.getInputStream().read() < 0) closed++; } catch (java.net.SocketTimeoutException ignored) { } }
         ok("同一来源未完成的握手最多 8 个", closed == 4);
+
+        attack(Files.createTempDirectory(home, "atk"));
 
         System.out.println("7. 发布签名");
         Path rk = home.resolve("release.key"), pkg = home.resolve("qcc_gateway-x64.tar.gz");
@@ -254,6 +257,128 @@ public final class GatewaySelfTest {
         System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：" + (linux ? "" : "管理端设置、") + "双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
     }
+
+    /** 只发 ClientHello，读到 ServerHello 后停住（第三方报告 F1 / F3）。返回对方第一帧的类型，-1 = 被直接断开。 */
+    static int half(Socket k, String id) throws Exception {
+        k.setSoTimeout(4_000);
+        k.getOutputStream().write(qcc.auth.ssl.QsslStream.PREFACE);
+        qcc.auth.ssl.QsslStream.writeOuter(k.getOutputStream(), 1, Stream.json(Stream.map("v", qcc.auth.ssl.QsslCrypto.MAGIC, "suite", qcc.auth.ssl.QsslCrypto.SUITE, "cr", qcc.auth.ssl.QsslCrypto.b64(new byte[32]),
+                "id", id, "idType", "node", "ek", qcc.auth.ssl.QsslCrypto.b64(qcc.auth.crypto.MlKem1024.generate().ek()))));
+        try { return qcc.auth.ssl.QsslStream.readOuter(new java.io.DataInputStream(k.getInputStream()), 65537).type(); } catch (IOException e) { return -1; }
+    }
+
+    static void attack(Path h) throws Exception {
+        System.out.println("6b. 第三方报告中的攻击");
+        InetAddress lo = InetAddress.getByName("127.0.0.1");
+        ServerSocket web = new ServerSocket(0, 50, lo);
+        Thread.ofPlatform().daemon(true).start(() -> app(web));
+        Handshake.Identity N = GwClient.identity(MlDsa87.generate()), A = GwClient.identity(MlDsa87.generate()), W = GwClient.identity(MlDsa87.generate()), X = GwClient.identity(MlDsa87.generate());
+
+        // 封锁规则本身（不经网络）
+        var g = new qcc.gateway.Guard(h.resolve("g.state"));
+        var K = qcc.gateway.Guard.Kind.SIGN;
+        g.strike("node", "198.51.100.1", K); g.strike("node", "198.51.100.1", K);
+        boolean none = g.until("198.51.100.1") == 0;
+        long one = g.strike("node", "198.51.100.1", K).until() - System.currentTimeMillis();
+        ok("签名错误 3 次封 1 小时", none && Math.abs(one - 3_600_000) < 1_000);
+        g.save();
+        var g2 = new qcc.gateway.Guard(h.resolve("g.state"));
+        ok("重启后仍然有效", g2.until("198.51.100.1") > 0);
+        long now = System.currentTimeMillis();
+        g2.unblock("all");
+        g2.apply("ban 198.51.100.1 198.51.100.1 " + (now - 1_000) + " 1 SIGN", now);
+        for (int i = 0; i < 2; i++) g2.strike("node", "198.51.100.1", K);
+        ok("再犯封 24 小时", Math.abs(g2.strike("node", "198.51.100.1", K).until() - now - 86_400_000) < 2_000);
+        for (int i = 0; i < 9; i++) g2.strike("node", "2001:db8:1:2::" + i, qcc.gateway.Guard.Kind.PARTIAL);
+        ok("握手中断第 10 次才封；IPv6 整个 /64 算一个来源", g2.until(Link.ipKey("2001:db8:1:2::1")) == 0 && g2.strike("node", "2001:db8:1:2:ffff::1", qcc.gateway.Guard.Kind.PARTIAL).until() > 0);
+        for (int i = 0; i < 20; i++) g2.strike("node", "127.0.0.1", K);
+        ok("本机自检不会被封；解除命令有效", g2.until("127.0.0.1") == 0 && g2.unblock("198.51.100.1") == 1 && g2.until("198.51.100.1") == 0);
+
+        int port; try (ServerSocket f = new ServerSocket(0, 1, lo)) { port = f.getLocalPort(); }
+        GatewayConfig cfg = GatewayConfig.parse("port=" + port + "\nbind=0.0.0.0\nmaxConnections=150\ntarget.web=http://127.0.0.1:" + web.getLocalPort() + "\ntarget.web.access=public\ntarget.in=tcp://127.0.0.1:" + web.getLocalPort() + "\ntarget.in.access=" + W.addr() + "\n", h.toString());
+        var s = new NetServer(cfg, N, A.addr(), h.resolve("a.sock"));
+        s.visitorIdleMs = 1_500;
+        boolean linux = System.getProperty("os.name").startsWith("Linux");
+        qcc.gateway.admin.AdminServer as = null;
+        Access acc = null;
+        if (linux) {
+            acc = new Access(cfg, new Audit(h.resolve("audit.log")));
+            Path k = h.resolve("w.dsapublic");
+            Files.writeString(k, "name=w\naddress=" + W.addr() + "\nkey=" + qcc.auth.ssl.QsslCrypto.b64(W.pk()) + "\n");
+            acc.add(k);
+            as = new qcc.gateway.admin.AdminServer(cfg, A, acc, new Audit(h.resolve("audit2.log")));
+            as.start(h.resolve("a.sock"));
+        }
+        Thread.ofPlatform().daemon(true).start(() -> { try { s.run(); } catch (IOException e) { e.printStackTrace(); } });
+        Thread.sleep(500);
+
+        // F4：只发 PING 不读回应
+        ok("F4 只发 PING 不读回应：很快断开", flood(port, N.addr(), 0x10, new byte[8]));
+        ok("F4 同类：不停打开无效的流、不读拒绝：很快断开", flood(port, N.addr(), 1, Stream.json(Stream.map("kind", "http", "target", "nope"))));
+
+        // F2：匿名连接只发 PING
+        GwClient f2 = GwClient.login(GwClient.dial("127.0.0.1", port, null), N.addr(), null, 0, null);
+        Thread.sleep(3_500);
+        ok("F2 匿名连接长时间不打开网页会断开", dead(f2));
+        if (!linux) { System.out.println("  跳过其余：Mac 的回环网卡没有 127.0.0.2"); return; }
+        s.visitorIdleMs = 300_000;
+        List<GwClient> many = new ArrayList<>();
+        int refused = 0;
+        for (int i = 0; i < 59; i++) many.add(GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.4"), N.addr(), i % 2 == 0 ? null : X, 0, null));
+        Thread.sleep(6_500);
+        for (int i = 0; i < 6; i++) { GwClient c = GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.4"), N.addr(), X, 0, null); Thread.sleep(100); if (c.conn().goaway() != null) refused++; }
+        ok("F2 同一来源的访客最多 64 条（随便生成的证书也算）", refused == 1 && many.get(0).conn().goaway() == null);
+        for (GwClient c : many) c.close();
+
+        // F1：握手频率
+        int hello = 0, lim = 0;
+        for (int i = 0; i < 70; i++) try { GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.5"), N.addr(), null, 0, null).close(); hello++; } catch (Err e) { if (e.code == Err.LIMIT) lim++; }
+        ok("F1 每个来源每分钟约 60 次握手（放行 " + hello + "，拒绝 " + lim + "）", hello >= 60 && hello < 68 && lim > 0);
+
+        // F3：占住管理登录名额
+        List<Socket> hold = new ArrayList<>();
+        int got = 0;
+        for (int i = 0; i < 6; i++) { Socket k = new Socket(lo, port, InetAddress.getByName("127.0.0.2"), 0); hold.add(k); if (half(k, A.addr()) == 2) got++; }
+        ok("F3 每个来源最多 4 条未完成的管理登录", got == 4);
+        acc.guard.good("127.0.0.3");
+        until(() -> s.guard.known("127.0.0.3"));
+        got = 0;
+        for (int j = 10; j < 20; j++) for (int i = 0; i < 4; i++) { Socket k = new Socket(lo, port, InetAddress.getByName("127.0.0." + j), 0); hold.add(k); if (half(k, A.addr()) == 2) got++; }
+        GwClient me = GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.3"), A.addr(), W, 0, "t");
+        ok("F3 十个来源一起占名额（" + got + "/40）时，维护者用过的来源仍能登录", got <= 28 && me.session.info.get("ok") != null);
+        long t0 = System.currentTimeMillis();
+        boolean cut = true;
+        for (Socket k : hold.subList(0, 4)) { k.setSoTimeout(12_000); try { while (k.getInputStream().read() >= 0) { } } catch (java.net.SocketTimeoutException e) { cut = false; } catch (IOException ignored) { } }
+        ok("F3 未完成的登录 10 秒内断开", cut && System.currentTimeMillis() - t0 < 12_000);
+        for (Socket k : hold) k.close();
+        final Access ac = acc;
+        for (int i = 0; i < 6; i++) { Socket k = new Socket(lo, port, InetAddress.getByName("127.0.0.2"), 0); half(k, A.addr()); k.close(); }
+        until(() -> s.guard.until("127.0.0.2") > 0);
+        ok("F3 握手中断满 10 次：管理端判定，网站端口同时封锁", ac.guard.until("127.0.0.2") > 0 && code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.2"), N.addr(), null, 0, null)) == Err.LIMIT);
+
+        // 封锁不影响已登录会话的恢复；网络进程发现的封锁同步给管理端
+        for (int i = 0; i < 3; i++) { GwClient c = GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.3"), N.addr(), X, 0, null); code(() -> c.target("tcp", "in")); code(() -> c.target("tcp", "in")); if (i == 1 && s.guard.until("127.0.0.3") > 0) got = 99; c.close(); }
+        until(() -> ac.guard.until("127.0.0.3") > 0);
+        ok("证书不在名单里访问受限目标 3 次被封（一条连接只记一次），并同步给管理端", got != 99 && ac.guard.until("127.0.0.3") > 0);
+        me.conn().link.close();
+        Thread.sleep(200);
+        GwClient back = GwClient.resume(GwClient.dial("127.0.0.1", port, "127.0.0.3"), me.session);
+        ok("被封锁时：不能新登录，已登录的会话可以恢复", back.session.info.get("ok") != null && code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.3"), A.addr(), W, 0, "t")) == Err.LIMIT);
+        Files.writeString(h.resolve("unblock"), "127.0.0.3");
+        until(() -> s.guard.until("127.0.0.3") == 0);
+        ok("qccgw unblock 后立即可以登录", code(() -> GwClient.login(GwClient.dial("127.0.0.1", port, "127.0.0.3"), A.addr(), W, 0, "t").close()) == 0);
+    }
+
+    /** 登录后只发不读，最多 20 秒。返回对方是否主动断开。 */
+    static boolean flood(int port, String id, int type, byte[] body) throws Exception {
+        var c = Handshake.connect(GwClient.dial("127.0.0.1", port, null), id, null, 0, null).conn;      // 没有启动读循环
+        var send = c.getClass().getDeclaredMethod("send", int.class, int.class, byte[].class, int.class, boolean.class);
+        send.setAccessible(true);
+        var dl = c.link.deadline(20_000);
+        try { for (int i = 1; ; i += 2) send.invoke(c, type, type == 1 ? i : 0, body, 0, true); }
+        catch (java.lang.reflect.InvocationTargetException e) { return dl.cancel(false); }
+    }
+    static boolean dead(GwClient c) { try { c.conn().link.out.write(new byte[1]); Thread.sleep(100); c.conn().link.out.write(new byte[1]); return false; } catch (IOException | InterruptedException e) { return true; } }
 
     static void until(java.util.function.BooleanSupplier c) throws InterruptedException { for (int i = 0; i < 200 && !c.getAsBoolean(); i++) Thread.sleep(50); }
 
@@ -510,6 +635,7 @@ public final class GatewaySelfTest {
         List<String> before = List.copyOf(out);
         down[0] = false;
         until(() -> out.size() > before.size());
+        Thread.sleep(500);                                         // 先发信、后记录位置：等旧实例写完再改
         Files.writeString(h.resolve("mail.sent"), "0\n");
         out.clear();
         mk.get().start(b, f);

@@ -6,6 +6,7 @@ import qcc.auth.crypto.QccAddress;
 import qcc.auth.json.StrictJson;
 import qcc.auth.ssl.QsslCrypto;
 import qcc.auth.ssl.QsslStream;
+import qcc.gateway.Guard;
 
 import java.io.IOException;
 import java.security.SecureRandom;
@@ -22,7 +23,7 @@ public final class Handshake {
     private Handshake() {}
 
     static final SecureRandom RND = new SecureRandom();
-    static final long HELLO_MS = 10_000, FINISH_MS = 30_000, RESUME_MS = 600_000;
+    static final long HELLO_MS = 10_000, ACCEPT_MS = 10_000, FINISH_MS = 30_000, RESUME_MS = 600_000;
     private static final int MAX_HELLO = 1 + 64 * 1024;
 
     /** 本端身份。 */
@@ -37,9 +38,10 @@ public final class Handshake {
         Principal accept(String addr, String device, long ttlMinutes, String ip);
         /** 恢复 / 定期复查时是否仍然有效。 */
         boolean still(Principal p);
-        /** 该来源是否暂时被封锁。 */
-        default boolean blocked(String ip) { return false; }
-        default void failed(String ip, String addr, String why) {}
+        /** 该来源封锁到什么时候；0 = 没有封。 */
+        default long blockedUntil(String ip) { return 0; }
+        /** 记一次失败。返回给证书持有人看的提示（可以为 null）。 */
+        default String failed(String ip, String addr, Guard.Kind kind, String why) { return null; }
         /** AUTH_OK 里附带的信息。 */
         default Map<String, Object> info(Principal p) { return Map.of(); }
     }
@@ -55,9 +57,18 @@ public final class Handshake {
         public Resumes(boolean enabled) { this.enabled = enabled; }
 
         private Saved get(String rid) {
+            sweep();
+            Saved s = map.get(rid);
+            return s == null || dead(s, System.currentTimeMillis()) ? null : s;
+        }
+        private volatile long swept;
+        private static boolean dead(Saved s, long now) { return now > s.who.expiresAt() || (s.closedAt > 0 && now - s.closedAt > RESUME_MS); }
+        /** 最多每 5 秒清理一次：否则大量无效的恢复请求会反复扫描整张表。 */
+        private void sweep() {
             long now = System.currentTimeMillis();
-            map.values().removeIf(s -> now > s.who.expiresAt() || (s.closedAt > 0 && now - s.closedAt > RESUME_MS));
-            return map.get(rid);
+            if (now - swept < 5_000) return;
+            swept = now;
+            map.values().removeIf(s -> dead(s, now));
         }
         /** 吊销：清除该地址的全部凭证并断开其连接。 */
         public void revoke(String addr, String why) {
@@ -74,9 +85,10 @@ public final class Handshake {
 
     /** first = 已读到的第一个外层帧。失败时已向对方说明并关闭，抛 IOException。 */
     public static Accepted accept(Link l, QsslStream.Outer first, Identity me, Auth auth, Resumes resumes) throws IOException {
-        ScheduledFuture<?> dl = l.deadline(FINISH_MS);
+        ScheduledFuture<?> dl = l.deadline(ACCEPT_MS);
         try {
-            if (auth.blocked(l.ip)) throw new Err(Err.LIMIT, "失败次数过多，请稍后再试");
+            long until = first.type() == QsslStream.CLIENT_HELLO ? auth.blockedUntil(l.ip) : 0;      // 断线恢复不受封锁影响
+            if (until > 0) throw new Err(Err.LIMIT, Guard.text(until), Math.max(1_000, until - System.currentTimeMillis()));
             if (first.type() == QsslStream.CLIENT_HELLO) return full(l, first.body(), me, auth, resumes);
             if (first.type() == QsslStream.RESUME_HELLO) return resume(l, first.body(), auth, resumes);
             throw new Err(Err.BAD_MESSAGE, "第一帧必须是 ClientHello 或 ResumeHello");
@@ -156,14 +168,21 @@ public final class Handshake {
     private static Accepted finish(Link l, QsslStream.Secrets s, byte[] sid, byte[] th, Auth auth, Resumes resumes, Resumes.Saved old, String oldKey) throws IOException, Err {
         QsslStream.Direction rx = new QsslStream.Direction(sid, 0, s.c2s()), tx = new QsslStream.Direction(sid, 1, s.s2c());
         byte[] cfS = QsslStream.finished(s.finS(), th);
-        QsslStream.Outer o = QsslStream.readOuter(l.in, QsslStream.MAX_OUTER);
-        if (o.type() != QsslStream.RECORD) throw new Err(Err.BAD_MESSAGE, "缺少第一条记录");
-        QsslStream.Frame f = rx.open(o.body(), QsslStream.finished(s.finC(), th));
-        if (f.type() != QsslStream.AUTH || f.stream() != 0) throw new QsslStream.ProtocolException("第一条记录必须是 AUTH");
-        Map<String, Object> m = Stream.parse(f.payload());
+        Map<String, Object> m;
+        try {
+            QsslStream.Outer o = QsslStream.readOuter(l.in, QsslStream.MAX_OUTER);
+            if (o.type() != QsslStream.RECORD) throw new QsslStream.ProtocolException("缺少第一条记录");
+            QsslStream.Frame f = rx.open(o.body(), QsslStream.finished(s.finC(), th));
+            if (f.type() != QsslStream.AUTH || f.stream() != 0) throw new QsslStream.ProtocolException("第一条记录必须是 AUTH");
+            m = Stream.parse(f.payload());
+        } catch (IOException e) {
+            if (old == null) auth.failed(l.ip, null, Guard.Kind.PARTIAL, Guard.Kind.PARTIAL.text);      // 让本机做完签名就不再继续
+            throw e;
+        }
 
         Principal who = old != null ? old.who : null;
-        String denied = null;
+        String denied = null, say = null;
+        Guard.Kind kind = Guard.Kind.SIGN;
         if (old != null) { if (!Boolean.TRUE.equals(m.get("resume"))) denied = "恢复时 AUTH 必须是 resume"; }
         else {
             String addr = null, device = m.get("device") instanceof String d ? d.replaceAll("\\p{Cntrl}", "") : "";
@@ -179,20 +198,21 @@ public final class Handshake {
             }
             if (denied == null) {
                 who = auth.accept(addr, device, m.get("ttl") instanceof Long t ? t : 0, l.ip);
-                if (who == null) denied = addr == null ? "必须签名登录" : "地址未授权";
+                if (who == null) { denied = addr == null ? "必须签名登录" : "地址未授权"; kind = addr == null ? Guard.Kind.PARTIAL : Guard.Kind.DENIED; }
             }
-            if (denied != null) auth.failed(l.ip, addr, denied);
+            if (denied != null) say = auth.failed(l.ip, addr, kind, denied);
         }
         if (denied != null) {
-            // 对外不区分原因；具体原因只进本机日志
+            // 对外不区分原因，具体原因只进本机日志；签名正确、只是没有授权时，告诉证书持有人还剩几次
             l.out.write(QsslStream.outer(QsslStream.RECORD, tx.seal(new QsslStream.Frame(QsslStream.GOAWAY, 0,
-                    Stream.json(Stream.map("error", Err.NOT_AUTHORISED, "message", "没有权限"))), 0, cfS)));
+                    Stream.json(Stream.map("error", Err.NOT_AUTHORISED, "message", kind == Guard.Kind.DENIED && say != null ? say : "没有权限"))), 0, cfS)));
             l.close();
             throw new IOException("认证失败：" + denied);
         }
 
         Resumes.Saved sv = null;
         String rid = null;
+        resumes.sweep();
         if (resumes.enabled && who.addr() != null) {
             sv = new Resumes.Saved();
             sv.secret = s.resume(); sv.th = th; sv.who = who;
@@ -209,7 +229,7 @@ public final class Handshake {
             if (oc != null) oc.close("已在新连接上恢复");
         }
         Resumes.Saved keep = sv;
-        return new Accepted(c, who, old != null, () -> { if (keep != null) keep.closedAt = System.currentTimeMillis(); });
+        return new Accepted(c, who, old != null, () -> { if (keep != null) { keep.closedAt = System.currentTimeMillis(); keep.conn = null; } });      // 不留住已断开连接的缓冲区
     }
 
     // ═══ 客户端 ═══════════════════════════════════════════════════

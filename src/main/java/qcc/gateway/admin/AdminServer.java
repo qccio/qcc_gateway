@@ -3,6 +3,7 @@ package qcc.gateway.admin;
 import qcc.auth.ssl.QsslStream;
 import qcc.gateway.Audit;
 import qcc.gateway.GatewayConfig;
+import qcc.gateway.Guard;
 import qcc.gateway.Log;
 import qcc.gateway.link.Err;
 import qcc.gateway.link.Handshake;
@@ -47,6 +48,45 @@ public final class AdminServer {
         this.files = new FileOps(audit);
         this.manage = new Manage(cfg, me.addr(), access, audit);
         this.resumes = new Handshake.Resumes(cfg.sessionResume);
+        access.guard.onChange((k, line) -> {
+            for (var q : peers) q.offer(line);
+            if (k.equals("ban")) { Guard.Ban b = Guard.parse(line); Thread.ofVirtual().start(() -> access.blocked(b)); }
+        });
+    }
+
+    // ═══ 封锁名单：与网络进程双向同步 ═══════════════════════════════
+
+    private final java.util.Set<java.util.concurrent.LinkedBlockingQueue<String>> peers = ConcurrentHashMap.newKeySet();
+
+    /** 网络进程只能报告新的封锁，不能解除。 */
+    private void sync(Link l) throws IOException {
+        var q = new java.util.concurrent.LinkedBlockingQueue<String>(200_000);
+        peers.add(q);
+        q.addAll(access.guard.lines());
+        var o = new java.io.DataOutputStream(l.out);
+        Thread w = Thread.ofVirtual().start(() -> { try { while (true) o.writeUTF(q.take()); } catch (IOException | InterruptedException e) { l.close(); } });
+        try {
+            while (true) {
+                String s = l.in.readUTF();
+                if (!s.startsWith("ban ")) continue;
+                Guard.Ban b = access.guard.apply(s, System.currentTimeMillis());
+                if (b != null) access.blocked(b);
+            }
+        } finally { peers.remove(q); w.interrupt(); l.close(); }
+    }
+
+    /** qccgw unblock 写一个文件，这里处理后删除。 */
+    private void unblock() {
+        try {
+            Path f = cfg.path("unblock");
+            if (Files.exists(f)) {
+                String who = Files.readString(f).strip();
+                int n = access.guard.unblock(who);
+                audit.write("login.unblocked", "ip", who, "count", (long) n);
+                access.guard.save();
+                Files.delete(f);
+            } else access.guard.save();
+        } catch (IOException | RuntimeException e) { log.warn("处理封锁名单出错：" + e.getMessage()); }
     }
 
     /** sock 所在目录的权限由调用方设置（只有网络进程的组能进入）。 */
@@ -59,6 +99,7 @@ public final class AdminServer {
             while (srv.isOpen()) try { SocketChannel c = srv.accept(); Thread.ofVirtual().start(() -> serve(c)); }
                 catch (IOException e) { if (srv.isOpen()) log.warn("接受连接失败：" + e.getMessage()); }
         });
+        timer.scheduleWithFixedDelay(this::unblock, 1, 1, TimeUnit.SECONDS);
         timer.scheduleWithFixedDelay(this::recheck, cfg.recheckSeconds, cfg.recheckSeconds, TimeUnit.SECONDS);
     }
 
@@ -68,6 +109,7 @@ public final class AdminServer {
         timer.shutdownNow();
         for (Handshake.Accepted a : live.keySet()) a.conn().goaway(Err.STOPPING, "服务器正在重启或网关已停止，请稍后重新登录");
         for (int i = 0; i < 20 && !live.isEmpty(); i++) try { Thread.sleep(100); } catch (InterruptedException e) { break; }
+        access.guard.save();
         shells.hangupAll();
     }
 
@@ -97,6 +139,7 @@ public final class AdminServer {
             String ip = raw.in.readUTF();
             dl.cancel(false);
             l = new Link(c, raw.in, ip);
+            if (ip.equals("#guard")) { sync(l); return; }
             QsslStream.Outer first = QsslStream.readOuter(l.in, 1 + 64 * 1024);
             Handshake.Accepted a = Handshake.accept(l, first, me, access, resumes);
             Handshake.Principal p = a.who();
@@ -109,7 +152,7 @@ public final class AdminServer {
                 audit.write("logout", "addr", p.addr(), "ip", ip, "reason", a.conn().reason());
             });
         } catch (IOException e) {
-            if (l != null) { log.info("来自 " + l.ip + " 的连接未建立：" + e.getMessage()); l.close(); } else try { c.close(); } catch (IOException ignored) { }
+            if (l != null) { if (!l.ip.equals("#guard")) log.info("来自 " + l.ip + " 的连接未建立：" + e.getMessage()); l.close(); } else try { c.close(); } catch (IOException ignored) { }
         }
     }
 

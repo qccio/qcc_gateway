@@ -5,6 +5,7 @@ import qcc.auth.crypto.QccAddress;
 import qcc.auth.ssl.QsslCrypto;
 import qcc.gateway.Audit;
 import qcc.gateway.GatewayConfig;
+import qcc.gateway.Guard;
 import qcc.gateway.Log;
 import qcc.gateway.link.Handshake;
 import qcc.gateway.link.Link;
@@ -22,7 +23,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 基础鉴权：公钥文件。一个维护者一个文件，放在 authorized 目录（root 所有、别人不能写）：
@@ -39,8 +39,6 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class Access implements Handshake.Auth {
     private static final Log log = new Log("授权");
     public static final String EXT = ".dsapublic";
-    static final long FAIL_WINDOW = 600_000, BLOCK_MS = 1_800_000;
-    static final int MAX_FAIL = 5;
 
     public record Member(String addr, String name, List<String> users, long expiresAt, Path file) {}
 
@@ -50,13 +48,13 @@ public final class Access implements Handshake.Auth {
     private volatile Map<String, Member> members = Map.of();
     private String stamp = "";
     private boolean loaded;
-    private record Fail(int count, long first, long blockedUntil) {}
-    private final Map<String, Fail> fails = new ConcurrentHashMap<>();
+    public final Guard guard;
 
     /** audit 可以为 null（命令行查询时）。 */
     public Access(GatewayConfig cfg, Audit audit) throws IOException {
         this.cfg = cfg;
         this.audit = audit;
+        this.guard = new Guard(audit == null ? null : cfg.path("guard.state"));
         this.dir = cfg.path("authorized");
         Files.createDirectories(dir);
         Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
@@ -161,7 +159,9 @@ public final class Access implements Handshake.Auth {
         reload();
         Member x = valid(addr);
         if (x == null) return null;
-        fails.remove(Link.ipKey(ip));
+        String key = Link.ipKey(ip);
+        guard.clear("admin", key, Guard.Kind.values());
+        guard.good(key);
         long minutes = Math.min(cfg.sessionMaxMinutes, ttl > 0 ? ttl : cfg.sessionMaxMinutes), until = System.currentTimeMillis() + minutes * 60_000;
         return new Handshake.Principal(addr, x.name, x.users, device, ip, x.expiresAt > 0 ? Math.min(until, x.expiresAt) : until);
     }
@@ -178,19 +178,18 @@ public final class Access implements Handshake.Auth {
         return x != null && x.users.containsAll(p.users()) && System.currentTimeMillis() < p.expiresAt();
     }
 
-    @Override public boolean blocked(String ip) { Fail f = fails.get(Link.ipKey(ip)); return f != null && System.currentTimeMillis() < f.blockedUntil; }
+    @Override public long blockedUntil(String ip) { return guard.until(Link.ipKey(ip)); }
 
-    @Override public void failed(String ip, String addr, String why) {
-        if (addr == null && (ip.startsWith("127.") || ip.equals("::1") || ip.equals("0:0:0:0:0:0:0:1"))) return;      // 本机自检（check / status）是匿名探测，不算登录失败
-        long now = System.currentTimeMillis();
-        if (fails.size() > 50_000) fails.values().removeIf(f -> now - f.first > FAIL_WINDOW && now > f.blockedUntil);
-        Fail f = fails.compute(Link.ipKey(ip), (k, o) -> {
-            Fail b = o == null || (now - o.first > FAIL_WINDOW && now > o.blockedUntil) ? new Fail(0, now, 0) : o;
-            int c = b.count + 1;
-            return new Fail(c, b.first, c >= MAX_FAIL ? now + BLOCK_MS : 0);
-        });
-        audit.write("login.fail", "addr", addr, "ip", ip, "reason", why, "count", (long) f.count);
-        if (f.count == MAX_FAIL) audit.write("login.blocked", "ip", ip, "minutes", BLOCK_MS / 60_000);
+    @Override public String failed(String ip, String addr, Guard.Kind kind, String why) {
+        Guard.Strike s = guard.strike("admin", ip, kind);
+        if (s == null && addr == null) return null;                 // 本机自检（check / status）是匿名探测，不算登录失败
+        if (kind != Guard.Kind.PARTIAL) audit.write("login.fail", "addr", addr, "ip", ip, "reason", why, "count", s == null ? null : (long) (s.until() > 0 ? kind.max : kind.max - s.left()));
+        return Guard.hint(s);
+    }
+
+    /** 封锁写入审计（并由它触发邮件）。 */
+    public void blocked(Guard.Ban b) {
+        audit.write("login.blocked", "ip", b.ip(), "minutes", Math.round((b.until() - System.currentTimeMillis()) / 60_000.0), "reason", b.kind().text, "times", (long) b.times());
     }
 
     @Override public Map<String, Object> info(Handshake.Principal p) {

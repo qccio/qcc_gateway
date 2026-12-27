@@ -24,7 +24,7 @@ public final class Link implements Closeable {
     public Link(SocketChannel ch, String ip) {
         this.ch = ch;
         this.ip = ip;
-        this.in = new DataInputStream(new java.io.BufferedInputStream(Channels.newInputStream(ch), 64 * 1024));
+        this.in = new DataInputStream(new java.io.BufferedInputStream(Channels.newInputStream(ch), 16 * 1024));
         this.out = Channels.newOutputStream(ch);
     }
 

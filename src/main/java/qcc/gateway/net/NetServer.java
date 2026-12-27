@@ -3,6 +3,7 @@ package qcc.gateway.net;
 import qcc.auth.ssl.QsslStream;
 import qcc.gateway.GatewayConfig;
 import qcc.gateway.GatewayConfig.Target;
+import qcc.gateway.Guard;
 import qcc.gateway.Log;
 import qcc.gateway.link.Err;
 import qcc.gateway.link.Handshake;
@@ -33,14 +34,21 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class NetServer implements Handshake.Auth {
     private static final Log log = new Log("网络");
     private static final int PENDING_PER_IP = 8, ADMIN_TOTAL = 64, ADMIN_PER_IP = 16;
+    /** 还没登录完的管理连接：每个来源 4 条；没有登录成功过的来源合计 32 条，维护者用过的来源不占这个名额。 */
+    private static final int LOGIN_PER_IP = 4, LOGIN_STRANGERS = 32;
+    /** 每个来源每分钟的握手次数；不在任何名单里的访客每个来源 64 条连接，合计不超过 maxConnections 的一半。 */
+    private static final int HELLO_PER_MINUTE = 60, VISITOR_PER_IP = 64;
+    /** 访客多久没有打开网页就断开。 */
+    public long visitorIdleMs = 300_000;
     private final GatewayConfig cfg;
     private final Handshake.Identity me;
     private final String adminId;
     private final Path adminSock;
     private final Handshake.Resumes resumes;
     private final Relay relay;
-    private final Map<String, Integer> pending = new ConcurrentHashMap<>(), admins = new ConcurrentHashMap<>();
-    private final AtomicInteger all = new AtomicInteger(), nodes = new AtomicInteger(), adminCount = new AtomicInteger();
+    private final Map<String, Integer> pending = new ConcurrentHashMap<>(), admins = new ConcurrentHashMap<>(), logins = new ConcurrentHashMap<>(), visitors = new ConcurrentHashMap<>();
+    private final AtomicInteger all = new AtomicInteger(), nodes = new AtomicInteger(), adminCount = new AtomicInteger(), loginCount = new AtomicInteger(), visitorCount = new AtomicInteger();
+    public final Guard guard = new Guard(null);
     private final Map<Handshake.Accepted, Boolean> live = new ConcurrentHashMap<>();
 
     public NetServer(GatewayConfig cfg, Handshake.Identity me, String adminId, Path adminSock) {
@@ -57,7 +65,50 @@ public final class NetServer implements Handshake.Auth {
         log.info("监听 " + cfg.bind + ":" + cfg.port + "，转发目标：" + (cfg.targets.isEmpty() ? "无" : String.join(", ", cfg.targets.keySet())) + "，中转：" + switch (cfg.relayMode) { case "open" -> "开放"; case "list" -> "名单 " + cfg.relayAccess.size() + " 个"; default -> "关闭"; });
         Thread.ofPlatform().daemon(true).name("expire").start(this::expire);
         if (cfg.targets.values().stream().anyMatch(t -> t.listen() != 0)) Thread.ofPlatform().daemon(true).name("map").start(this::maps);
+        Thread.ofPlatform().daemon(true).name("guard").start(this::sync);
         accept(srv, null);
+    }
+
+    // ═══ 来源封锁：本进程在最前面拦截，正式名单由管理进程保存 ═══════════
+
+    private void sync() {
+        var out = new java.util.concurrent.LinkedBlockingQueue<String>(10_000);
+        guard.onChange((k, line) -> { if (k.equals("ban")) out.offer(line); });
+        while (true) {
+            try (SocketChannel u = SocketChannel.open(StandardProtocolFamily.UNIX)) {
+                u.connect(UnixDomainSocketAddress.of(adminSock));
+                Link a = new Link(u, "");
+                var o = new java.io.DataOutputStream(a.out);
+                o.writeUTF("#guard");
+                for (String l : guard.lines()) if (l.startsWith("ban ")) out.offer(l);
+                Thread w = Thread.ofVirtual().start(() -> { try { while (true) o.writeUTF(out.take()); } catch (IOException | InterruptedException e) { a.close(); } });
+                try { while (true) guard.apply(a.in.readUTF(), System.currentTimeMillis()); } finally { w.interrupt(); }
+            } catch (IOException | RuntimeException ignored) { }
+            try { Thread.sleep(3_000); } catch (InterruptedException e) { return; }
+        }
+    }
+
+    private record Bucket(double left, long at) {}
+    private final Map<String, Bucket> hellos = new ConcurrentHashMap<>();
+
+    /** 握手频率：平均每秒 1 次，最多连续 60 次。每次握手都要做一次签名，不能让一个来源无限触发。 */
+    private boolean rate(String key) {
+        if (key.equals("127.0.0.1")) return true;
+        long now = System.currentTimeMillis();
+        double per = HELLO_PER_MINUTE / 60_000.0;
+        if (hellos.size() > 50_000) { hellos.values().removeIf(b -> now - b.at > 60_000); if (hellos.size() > 50_000) hellos.clear(); }
+        boolean[] ok = {false};
+        hellos.compute(key, (k, b) -> {
+            double n = b == null ? HELLO_PER_MINUTE : Math.min(HELLO_PER_MINUTE, b.left + (now - b.at) * per);
+            ok[0] = n >= 1;
+            return new Bucket(ok[0] ? n - 1 : n, now);
+        });
+        return ok[0];
+    }
+
+    /** 不在任何名单里：匿名，或自己随便生成的证书。 */
+    private boolean visitor(String addr) {
+        return addr == null || (cfg.targets.values().stream().noneMatch(t -> t.access().contains(addr)) && !cfg.relayAccess.contains(addr));
     }
 
     // ═══ 单独对外的端口 ═══════════════════════════════════════════════
@@ -130,8 +181,10 @@ public final class NetServer implements Handshake.Auth {
             if (ip.indexOf('%') > 0) ip = ip.substring(0, ip.indexOf('%'));
             key = Link.ipKey(ip);
             l = new Link(c, ip);
-            if (all.get() > cfg.maxConnections + 2 * ADMIN_TOTAL || !(held = take(pending, key, PENDING_PER_IP))) { l.close(); return; }
-            var dl = l.deadline(10_000);
+            long ban = guard.until(key);
+            boolean known = guard.known(key);           // 维护者用过的来源：总数占满时仍然放行
+            if ((!known && all.get() > cfg.maxConnections + 2 * ADMIN_TOTAL) || !(held = take(pending, key, ban > 0 ? 2 : PENDING_PER_IP))) { l.close(); return; }
+            var dl = l.deadline(ban > 0 ? 3_000 : 10_000);
             byte[] pre = l.in.readNBytes(QsslStream.PREFACE.length);
             // 浏览器入口：只在单独开放的网站端口上接受，管理用的主端口不解析 HTTP
             if (only != null && only.http() && pre.length == 8 && new String(pre, java.nio.charset.StandardCharsets.ISO_8859_1).startsWith("GET /")) {
@@ -143,19 +196,34 @@ public final class NetServer implements Handshake.Auth {
             if (!java.util.Arrays.equals(pre, QsslStream.PREFACE)) { l.close(); return; }
             QsslStream.Outer first = QsslStream.readOuter(l.in, 1 + 64 * 1024);
             dl.cancel(false);
+            // 被封锁的来源只能恢复已登录的会话（要出示上次会话的密钥）
+            if (ban > 0 && first.type() != QsslStream.RESUME_HELLO) { Handshake.refuse(l, new Err(Err.LIMIT, Guard.text(ban), Math.max(1_000, ban - System.currentTimeMillis()))); return; }
+            if (!rate(key)) { busy(l, first, "连接过于频繁，请稍后再试"); return; }
             String id;
             try { id = Handshake.helloId(first); } catch (Err e) { Handshake.refuse(l, e); return; }
             if (only == null && id.equals(adminId)) {
                 give(pending, key); held = false;
-                admin(l, first, key);
+                admin(l, first, key, known);
             } else if (id.equals(me.addr())) {
-                if (nodes.incrementAndGet() > cfg.maxConnections) { nodes.decrementAndGet(); Handshake.refuse(l, new Err(Err.OVERLOADED, "节点繁忙", 5_000)); return; }
+                if (nodes.incrementAndGet() > cfg.maxConnections && !known) { nodes.decrementAndGet(); Handshake.refuse(l, new Err(Err.OVERLOADED, "节点繁忙", 5_000)); return; }
+                boolean mine = false, visitor = false;
                 try {
                     Handshake.Accepted ac = Handshake.accept(l, first, me, only == null ? this : new One(only), resumes);
                     give(pending, key); held = false;
+                    visitor = visitor(ac.who().addr());
+                    if (visitor && (!(mine = take(visitors, key, VISITOR_PER_IP)) | visitorCount.incrementAndGet() > Math.max(1, cfg.maxConnections / 2))) {
+                        ac.onClosed().run();
+                        ac.conn().goaway(Err.OVERLOADED, mine ? "节点繁忙" : "来自同一网络的连接过多");
+                        return;
+                    }
                     live.put(ac, true);
-                    ac.conn().run((s, req) -> open(s, req, ac.who(), only), () -> { live.remove(ac); ac.onClosed().run(); });
-                } finally { nodes.decrementAndGet(); }
+                    var struck = new java.util.concurrent.atomic.AtomicBoolean();
+                    ac.conn().run((s, req) -> open(s, req, ac.who(), only, struck), () -> { live.remove(ac); ac.onClosed().run(); });
+                } finally {
+                    nodes.decrementAndGet();
+                    if (visitor) visitorCount.decrementAndGet();
+                    if (mine) give(visitors, key);
+                }
             } else Handshake.refuse(l, new Err(Err.UNKNOWN_ID, "不认识的身份"));
         } catch (IOException | RuntimeException e) {
             if (l != null) l.close(); else try { c.close(); } catch (IOException ignored) { }
@@ -165,21 +233,39 @@ public final class NetServer implements Handshake.Auth {
         }
     }
 
-    /** 转给管理进程：先写来源 IP 与已读到的第一帧，之后双向原样转发。 */
-    private void admin(Link l, QsslStream.Outer first, String key) throws IOException {
-        if (!take(admins, key, ADMIN_PER_IP)) { Handshake.refuse(l, new Err(Err.LIMIT, "管理连接过多")); return; }
+    /**
+     * 转给管理进程：先写来源 IP 与已读到的第一帧，之后双向原样转发。
+     * 登录完成前只占“登录中”的名额；管理进程送出第一条加密记录（AUTH_OK，或拒绝后立即断开）才算正式的管理连接。
+     */
+    private void admin(Link l, QsslStream.Outer first, String key, boolean known) throws IOException {
+        if (!take(logins, key, LOGIN_PER_IP)) { busy(l, first, "正在登录的连接过多，请稍后再试"); return; }
+        boolean login = true, held = false;
+        if (!known) loginCount.incrementAndGet();
         try {
-            if (adminCount.incrementAndGet() > ADMIN_TOTAL) { Handshake.refuse(l, new Err(Err.LIMIT, "管理连接过多")); return; }
+            if (!known && loginCount.get() > LOGIN_STRANGERS) { busy(l, first, "正在登录的连接过多，请稍后再试"); return; }
+            var dl = l.deadline(12_000);
             try (SocketChannel u = SocketChannel.open(StandardProtocolFamily.UNIX)) {
                 u.connect(UnixDomainSocketAddress.of(adminSock));
                 Link a = new Link(u, l.ip);
                 new java.io.DataOutputStream(a.out).writeUTF(l.ip);
                 a.out.write(QsslStream.outer(first.type(), first.body()));
                 Thread.ofVirtual().start(() -> { splice(l, a); a.close(); l.close(); });
-                splice(a, l);
-            } finally { l.close(); }
-        } finally { adminCount.decrementAndGet(); give(admins, key); }
+                QsslStream.Outer o;
+                do { o = QsslStream.readOuter(a.in, 1 + 64 * 1024); l.out.write(QsslStream.outer(o.type(), o.body())); } while (o.type() != QsslStream.RECORD);
+                dl.cancel(false);
+                give(logins, key); login = false;
+                if (!known) loginCount.decrementAndGet();
+                if (!(held = take(admins, key, ADMIN_PER_IP)) || adminCount.incrementAndGet() > ADMIN_TOTAL) { if (held) adminCount.decrementAndGet(); return; }
+                try { splice(a, l); } finally { adminCount.decrementAndGet(); }
+            } finally { dl.cancel(false); l.close(); }
+        } finally {
+            if (login) { give(logins, key); if (!known) loginCount.decrementAndGet(); }
+            if (held) give(admins, key);
+        }
     }
+
+    /** 临时拒绝。断线恢复时只断开、不说明：客户端把它当成网络问题自动重试；收到错误则会结束会话，要求重新输入密码。 */
+    private static void busy(Link l, QsslStream.Outer first, String why) { if (first.type() == QsslStream.RESUME_HELLO) l.close(); else Handshake.refuse(l, new Err(Err.LIMIT, why, 5_000)); }
 
     private static void splice(Link from, Link to) {
         byte[] b = new byte[32 * 1024];
@@ -187,10 +273,11 @@ public final class NetServer implements Handshake.Auth {
         try { while ((n = from.in.read(b)) >= 0) to.out.write(b, 0, n); } catch (IOException ignored) { }
     }
 
-    private void open(Stream s, Map<String, Object> req, Handshake.Principal p, Target only) throws Exception {
+    private void open(Stream s, Map<String, Object> req, Handshake.Principal p, Target only, java.util.concurrent.atomic.AtomicBoolean struck) throws Exception {
         if (only == null && "relay".equals(req.get("kind"))) {
             Stream.only(req, Set.of("kind", "host", "port"));
             if (!(req.get("host") instanceof String h) || !(req.get("port") instanceof Long port)) throw new Err(Err.BAD_MESSAGE, "缺少中转地址");
+            if (!relay.allowed(p.addr())) throw deny(p, struck);
             relay.open(s, p.addr(), h, port);
             return;
         }
@@ -199,9 +286,18 @@ public final class NetServer implements Handshake.Auth {
         if (only != null && t != only) t = null;
         // 目标不存在、类型不符、没有权限：对外回答相同
         if (t == null || !(t.http() ? "http" : "tcp").equals(req.get("kind")) || !(t.access().isEmpty() || (p.addr() != null && t.access().contains(p.addr()))))
-            throw new Err(Err.TARGET_NOT_ALLOWED, "目标不存在或不允许");
+            throw deny(p, struck);
         if (t.http()) Forward.http(s, t, p.ip(), p.addr(), cfg.forwardedProto); else Forward.tcp(s, t);
     }
+
+    /** 证书不在这个目标或中转的名单里。一条连接只记一次：一个网页会同时发出很多请求。 */
+    private Err deny(Handshake.Principal p, java.util.concurrent.atomic.AtomicBoolean struck) {
+        String h = struck.compareAndSet(false, true) ? failed(p.ip(), p.addr(), p.addr() == null ? Guard.Kind.PARTIAL : Guard.Kind.DENIED, "") : null;
+        return new Err(Err.TARGET_NOT_ALLOWED, p.addr() == null || h == null ? "目标不存在或不允许" : h);
+    }
+
+    @Override public long blockedUntil(String ip) { return guard.until(Link.ipKey(ip)); }
+    @Override public String failed(String ip, String addr, Guard.Kind kind, String why) { return Guard.hint(guard.strike("node", ip, kind)); }
 
     // ═══ 认证：匿名只能访问公开目标 ═══════════════════════════════════
 
@@ -211,6 +307,8 @@ public final class NetServer implements Handshake.Auth {
         One(Target t) { this.t = t; }
         @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) { return grant(List.of(t), addr, device, ttl, ip); }
         @Override public boolean still(Handshake.Principal p) { return NetServer.this.still(p); }
+        @Override public long blockedUntil(String ip) { return NetServer.this.blockedUntil(ip); }
+        @Override public String failed(String ip, String addr, Guard.Kind kind, String why) { return NetServer.this.failed(ip, addr, kind, why); }
     }
 
     @Override public Handshake.Principal accept(String addr, String device, long ttl, String ip) { return relay.allowed(addr) ? grant(addr, device, ttl, ip) : grant(cfg.targets.values(), addr, device, ttl, ip); }
@@ -221,6 +319,8 @@ public final class NetServer implements Handshake.Auth {
     }
 
     private Handshake.Principal grant(String addr, String device, long ttl, String ip) {
+        // 访客谁都能登录成功，所以只清除“没有完成的握手”；名单里的证书才清除全部
+        if (visitor(addr)) guard.clear("node", Link.ipKey(ip), Guard.Kind.PARTIAL); else guard.clear("node", Link.ipKey(ip), Guard.Kind.values());
         long min = Math.min(cfg.sessionMaxMinutes, ttl > 0 ? ttl : cfg.sessionMaxMinutes);
         return new Handshake.Principal(addr, "", List.of(), device, ip, System.currentTimeMillis() + min * 60_000);
     }
@@ -229,8 +329,11 @@ public final class NetServer implements Handshake.Auth {
 
     private void expire() {
         while (true) try {
-            Thread.sleep(15_000);
-            for (Handshake.Accepted a : live.keySet()) if (!still(a.who())) a.conn().goaway(8, "会话到期，请重新登录");
+            Thread.sleep(Math.min(15_000, visitorIdleMs));
+            for (Handshake.Accepted a : live.keySet()) {
+                if (!still(a.who())) a.conn().goaway(8, "会话到期，请重新登录");
+                else if (visitor(a.who().addr()) && a.conn().idleMs() > visitorIdleMs) a.conn().close("长时间没有打开网页");      // 客户端下次使用时自动重连
+            }
         } catch (InterruptedException e) { return; } catch (RuntimeException e) { log.warn("到期检查出错：" + e); }
     }
 }

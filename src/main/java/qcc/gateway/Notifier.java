@@ -298,7 +298,7 @@ public final class Notifier {
         for (Map<String, Object> m : list) {
             String ev = String.valueOf(m.get("event"));
             if (ev.equals("login.fail")) { nf++; fails.merge(clean(m.get("ip"), 60) + place(m.get("ip")) + "  " + clean(m.get("reason"), 60), 1, Integer::sum); continue; }
-            if (ev.equals("login.blocked")) { nb++; fails.merge(clean(m.get("ip"), 60) + place(m.get("ip")) + "  已封锁 " + m.get("minutes") + " 分钟", 1, Integer::sum); continue; }
+            if (ev.equals("login.blocked")) { nb++; fails.merge(clean(m.get("ip"), 60) + place(m.get("ip")) + "  已封锁 " + m.get("minutes") + " 分钟" + (m.get("reason") != null ? "（" + clean(m.get("reason"), 40) + "）" : ""), 1, Integer::sum); continue; }
             if (ev.equals("net.exit")) { exits++; continue; }
             g.computeIfAbsent(ev + "|" + (ev.startsWith("login.") ? m.get("addr") + "|" + m.get("ip") + "|" + m.get("device") : m.get("n")), k -> new ArrayList<>()).add(m);
         }

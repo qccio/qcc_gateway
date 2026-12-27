@@ -39,6 +39,8 @@ import java.util.concurrent.TimeUnit;
  *     info              输出服务器连接串（不含秘密，在 Qcc_term 里粘贴）
  *     verify <安装包>    核对安装包的发布签名（同目录的 .sig），输出版本号
  *     check          自检：连接本机端口并核对 nodeId / adminId
+ *     blocked        列出被封锁的来源 IP
+ *     unblock <IP|all>  解除封锁
  *     audit          核对审计日志的哈希链
  *     mail login | test | status | logout   安全事件邮件
  */
@@ -77,13 +79,28 @@ public final class GatewayServer {
                 catch (IOException | IllegalArgumentException e) { System.err.println("发布签名核对失败：" + e.getMessage()); System.exit(1); }
             }
             case "check" -> check(cfg);
+            case "blocked" -> {
+                List<Guard.Ban> l = new Guard(cfg.path("guard.state")).list();
+                if (l.isEmpty()) System.out.println("没有被封锁的来源");
+                for (Guard.Ban b : l) System.out.println(b.ip() + (b.key().endsWith("/64") ? "（整个 /64）" : "") + "  " + Geo.country(b.ip()) + "  " + b.kind().text + "  第 " + b.times() + " 次  " + Guard.text(b.until()).replace("来源 IP 已被封锁，", ""));
+            }
+            case "unblock" -> {
+                if (arg == null || !(arg.equals("all") || arg.matches("[0-9a-fA-F.:]+"))) { System.err.println("用法：qccgw unblock <IP 或 all>"); System.exit(2); }
+                String who = arg;
+                boolean was = new Guard(cfg.path("guard.state")).list().stream().anyMatch(b -> who.equals("all") || b.key().equals(qcc.gateway.link.Link.ipKey(who)));
+                Path f = cfg.path("unblock");
+                Notifier.write(f, who);
+                for (int i = 0; i < 50 && Files.exists(f); i++) Thread.sleep(100);
+                if (Files.deleteIfExists(f)) { System.err.println("网关没有运行，没有解除"); System.exit(1); }
+                System.out.println(was ? "已解除 " + who : who + " 没有被封锁");
+            }
             case "audit" -> {
                 long bad = Audit.verify(cfg.path("audit.log"));
                 System.out.println(bad == 0 ? "审计日志完整" : "审计日志从第 " + bad + " 行开始不一致");
                 if (bad != 0) System.exit(1);
             }
             case "mail" -> System.exit(Notifier.command(cfg.path(""), arg, String.valueOf(ids(cfg).get("adminId"))));
-            default -> { System.err.println("未知命令 " + cmd + "（start / keys / add / remove / info / verify / check / audit / mail）"); System.exit(2); }
+            default -> { System.err.println("未知命令 " + cmd + "（start / keys / add / remove / info / verify / check / blocked / unblock / audit / mail）"); System.exit(2); }
         }
     }
 
@@ -178,7 +195,7 @@ public final class GatewayServer {
         List<String> c = new ArrayList<>(List.of("setpriv", "--reuid=" + cfg.netUser, "--regid=" + cfg.netUser, "--clear-groups", "--no-new-privs"));
         c.addAll(cfg.port < 1024 ? List.of("--inh-caps=-all,+net_bind_service", "--ambient-caps=-all,+net_bind_service", "--bounding-set=-all,+net_bind_service")
                 : List.of("--inh-caps=-all", "--bounding-set=-all"));
-        c.addAll(List.of(ProcessHandle.current().info().command().orElse("java"), "-Xmx" + netHeapMb() + "m", "-XX:+UseSerialGC", "-XX:-UsePerfData", "-XX:+DisableAttachMechanism", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+        c.addAll(List.of(ProcessHandle.current().info().command().orElse("java"), "-Xmx" + netHeapMb() + "m", "-XX:+UseSerialGC", "-XX:+ExitOnOutOfMemoryError", "-XX:-UsePerfData", "-XX:+DisableAttachMechanism", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
                 "-cp", jar.toString(), "qcc.gateway.GatewayServer", "net"));
         ProcessBuilder pb = new ProcessBuilder(c).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).directory(new java.io.File("/"));
         pb.environment().clear();
