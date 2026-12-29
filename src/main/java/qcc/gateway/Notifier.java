@@ -31,21 +31,28 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 安全事件邮件。事件取自审计日志；发信用 Qmail（QCC-SSL），会话由手机授权（qccgw mail login）。
  *
- *   立即发送：登录成功、会话换了 IP、公钥名单变化、授权撤销、网关启动、审计日志异常
+ *   立即发送：登录成功、会话换了 IP、公钥名单变化、授权撤销、网关启动、审计日志异常、负载过高、新的端口、可疑程序
  *   合并发送（10 分钟一封）：登录失败、来源被封锁、网络进程重启 —— 公网扫描很多，逐条发会淹没真正重要的邮件
+ *   设置了发送时段（digest）时，一般事件攒到指定的整点再发；URGENT 里的仍然立即发送
+ *   每日报告（report）：登录、负载、流量、端口，在指定的整点发送
  *
  * 配置在数据目录的 mail.properties，修改后自动生效，不需要重启。发送失败保留并重试；进程重启后从上次发到的审计序号继续。
  * 边界：拿到 root 的攻击者可以停掉它，所以登录邮件在登录后几秒内发出。
  */
 public final class Notifier {
     private static final Log log = new Log("邮件");
-    private static final Set<String> NOW = Set.of("login.ok", "login.resume", "keys.changed", "config", "config.denied", "revoked", "start", "audit.broken"), LATER = Set.of("login.fail", "login.blocked", "net.exit");
+    private static final Set<String> NOW = Set.of("login.ok", "login.resume", "keys.changed", "config", "config.denied", "revoked", "start", "audit.broken", "load.high", "load.busy", "load.ok", "disk.low", "traffic.high", "port.new", "port.changed", "proc.temp"), LATER = Set.of("login.fail", "login.blocked", "net.exit");
+    /** 可能是有人入侵，或服务已经受影响：不等发送时段。从新的国家登录也算。 */
+    private static final Set<String> URGENT = Set.of("keys.changed", "config", "config.denied", "revoked", "audit.broken", "load.busy", "disk.low", "traffic.high", "port.new", "port.changed", "proc.temp");
     /** 主题按这个顺序取最重要的一项。 */
-    private static final List<String> RANK = List.of("login.ok", "login.resume", "keys.changed", "config", "config.denied", "audit.broken", "revoked", "start");
+    private static final List<String> RANK = List.of("proc.temp", "port.changed", "port.new", "load.busy", "login.ok", "login.resume", "keys.changed", "config", "config.denied", "audit.broken", "revoked", "disk.low", "traffic.high", "load.high", "load.ok", "start");
     private static final int MAX = 500;
 
-    /** from = 授权的发件邮箱；to = 收件人；name = 邮件里显示的服务器名称；zone = 时间的时区。其余键（chainId chainNodes tag）交给 qccmailclient。 */
-    public record Settings(String from, List<String> to, String name, ZoneId zone, Path file, Path vault) {
+    /**
+     * from = 授权的发件邮箱；to = 收件人；name = 邮件里显示的服务器名称；zone = 时间的时区。其余键（chainId chainNodes tag）交给 qccmailclient。
+     * digest = 一般事件的发送时段（整点，按 zone），空 = 立即；report = 每日报告的整点，-1 = 不发。
+     */
+    public record Settings(String from, List<String> to, String name, ZoneId zone, Path file, Path vault, List<Integer> digest, int report) {
         QmailConfig qmail() throws IOException { return QmailConfig.load(file).from(from).vault(vault); }
     }
 
@@ -68,6 +75,12 @@ public final class Notifier {
     private long dropped, laterSince, nextTry, wait, lastUse, sent;
     private String stamp = "";
     private Settings cur;
+    /** 每日报告里的状态部分。 */
+    public volatile java.util.function.Supplier<String> daily = () -> "";
+    private Path auditFile;
+    private long nextReport, reportWait;
+    /** 测试时替换。 */
+    public java.util.function.LongSupplier clock = System::currentTimeMillis;
     private Sender sender;
 
     public Notifier(Path home, String adminId, Opener opener) {
@@ -92,7 +105,7 @@ public final class Notifier {
         if (!Files.exists(f)) return null;
         Properties p = new Properties();
         p.load(new StringReader(Files.readString(f)));
-        for (String k : p.stringPropertyNames()) if (!Set.of("from", "to", "name", "zone", "chainId", "chainNodes", "tag", "timeoutSeconds").contains(k)) throw new IllegalArgumentException("mail.properties 里有不认识的配置项：" + k);
+        for (String k : p.stringPropertyNames()) if (!Set.of("from", "to", "name", "zone", "chainId", "chainNodes", "tag", "timeoutSeconds", "digest", "report").contains(k)) throw new IllegalArgumentException("mail.properties 里有不认识的配置项：" + k);
         String from = p.getProperty("from", "").strip();
         List<String> to = GatewayConfig.split(p.getProperty("to", ""));
         if (from.isEmpty()) return null;
@@ -102,7 +115,25 @@ public final class Notifier {
         try { z = p.getProperty("zone", "").isBlank() ? ZoneId.systemDefault() : ZoneId.of(p.getProperty("zone").strip()); }
         catch (java.time.DateTimeException e) { throw new IllegalArgumentException("zone 无效，例如 Asia/Bangkok"); }
         String name = clean(p.getProperty("name", ""), 40);
-        return new Settings(from, to, name.isEmpty() ? hostname() : name, z, f, home.resolve("mail").toAbsolutePath().normalize());
+        return new Settings(from, to, name.isEmpty() ? hostname() : name, z, f, home.resolve("mail").toAbsolutePath().normalize(),
+                hours(p.getProperty("digest", "")), p.getProperty("report", "").isBlank() ? -1 : hours(p.getProperty("report")).get(0));
+    }
+
+    static List<Integer> hours(String s) {
+        java.util.TreeSet<Integer> r = new java.util.TreeSet<>();
+        for (String x : GatewayConfig.split(s)) { if (!x.matches("\\d{1,2}") || Integer.parseInt(x) > 23) throw new IllegalArgumentException("发送时间要写 0–23 的整点：" + clean(x, 20)); r.add(Integer.parseInt(x)); }
+        return List.copyOf(r);
+    }
+
+    /** 保存发送时段与每日报告时间；空 = 立即 / 不发。 */
+    public static void schedule(Path home, String digest, String report) throws IOException {
+        List<Integer> d = hours(digest), r = hours(report);
+        if (r.size() > 1) throw new IllegalArgumentException("每日报告只能选一个时间");
+        Path f = home.resolve("mail.properties");
+        List<String> l = new ArrayList<>();
+        if (!d.isEmpty()) l.add("digest=" + String.join(",", d.stream().map(String::valueOf).toList()));
+        if (!r.isEmpty()) l.add("report=" + r.get(0));
+        write(f, GatewayConfig.replace(Files.readString(f), "digest|report", l));
     }
 
     /** 写入 from / to / name，保留其他已有的项。 */
@@ -147,6 +178,7 @@ public final class Notifier {
 
     /** 接在审计日志上并开始工作。必须在写第一条事件之前调用。 */
     public void start(Audit audit, Path auditFile) {
+        this.auditFile = auditFile;
         try {
             Path c = home.resolve("mail.sent");
             if (Files.exists(c)) {                                  // 上次没来得及发出的
@@ -184,20 +216,90 @@ public final class Notifier {
                 Files.deleteIfExists(home.resolve("mail.sent"));
                 continue;
             }
+            report();
             boolean fresh;
-            synchronized (in) { fresh = in.stream().anyMatch(m -> NOW.contains(m.get("event"))); }
+            synchronized (in) { fresh = in.stream().anyMatch(this::now); }
             if (fresh) Thread.sleep(gatherMs);                       // 一次登录有两条连接，合成一封
             synchronized (in) {
                 while (!in.isEmpty()) { Map<String, Object> m = in.poll(); if (pending.size() < MAX) pending.add(m); else dropped++; }
             }
             long now = System.currentTimeMillis();
             if (pending.isEmpty()) laterSince = 0; else if (laterSince == 0) laterSince = now;
-            boolean due = !pending.isEmpty() && (pending.stream().anyMatch(m -> NOW.contains(m.get("event"))) || now - laterSince >= laterMs);
+            boolean due = !pending.isEmpty() && (pending.stream().anyMatch(this::now) || (cur.digest.isEmpty() ? now - laterSince >= laterMs : clock.getAsLong() >= next(pending.stream().mapToLong(m -> m.get("at") instanceof Long t ? t : 0).min().orElse(0), cur.digest, cur.zone)));
             if (due && (fresh || now >= nextTry)) deliver();
             else if (now - lastUse > 20 * 3_600_000L && now >= nextTry) {                  // 长期没有事件也保持会话有效
                 try { sender().keep(); used("会话有效"); } catch (Exception e) { failed(e); }
             }
         } catch (InterruptedException e) { return; } catch (IOException | RuntimeException e) { log.warn("" + e); pause(); }
+    }
+
+    /** 需要马上发，不等发送时段。 */
+    private boolean now(Map<String, Object> m) {
+        String ev = String.valueOf(m.get("event"));
+        return NOW.contains(ev) && (cur == null || cur.digest.isEmpty() || URGENT.contains(ev) || "country".equals(m.get("fresh")));
+    }
+
+    /** at 之后的第一个整点。 */
+    static long next(long at, List<Integer> hours, ZoneId z) {
+        java.time.ZonedDateTime t = Instant.ofEpochMilli(at).atZone(z).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        for (int i = 1; i <= 25; i++) if (hours.contains(t.plusHours(i).getHour())) return t.plusHours(i).toInstant().toEpochMilli();
+        return at + 86_400_000;
+    }
+
+    /** 到时间就发每日报告。上次发送的时间记在 mail.report。 */
+    private void report() throws IOException {
+        if (cur.report < 0) return;
+        Path f = home.resolve("mail.report");
+        long now = clock.getAsLong(), last;
+        if (now < nextReport) return;
+        try { last = Long.parseLong(Files.readString(f).strip()); } catch (IOException | NumberFormatException e) { last = now; write(f, now + "\n"); }
+        nextReport = Math.min(now + 60_000, next(last, List.of(cur.report), cur.zone));
+        if (now < next(last, List.of(cur.report), cur.zone)) return;
+        try {
+            String body = summary(auditFile, now - 86_400_000, cur, adminId);
+            if (rest == null) rest = daily.get();                   // 取出就重新开始统计；发送失败时留着下次用
+            List<String> bad = sender().send(cur.to, "[" + cur.name + "] 每日报告", body + rest);
+            if (bad.size() >= cur.to.size()) throw new IOException("没有一个收件人投递成功：" + bad);
+            rest = null;
+            write(f, now + "\n");
+            reportWait = 0;
+            used("已发送每日报告");
+        } catch (Exception e) {
+            sender = null;
+            reportWait = reportWait == 0 ? 60_000 : Math.min(reportWait * 2, 3_600_000);
+            nextReport = now + reportWait;
+            log.warn("每日报告发送失败，" + reportWait / 1000 + " 秒后重试：" + e.getMessage());
+            state(false, e.getMessage());
+        }
+    }
+    private String rest;
+
+    /** 最近一天的登录情况，取自审计日志。 */
+    static String summary(Path audit, long since, Settings s, String adminId) throws IOException {
+        Map<String, Integer> ok = new TreeMap<>();
+        Map<String, Integer> other = new LinkedHashMap<>();
+        java.util.Set<String> from = new java.util.HashSet<>();
+        int fail = 0, ban = 0;
+        try (var lines = Files.lines(audit)) {
+            for (String l : (Iterable<String>) lines::iterator) {
+                Map<String, Object> m;
+                try { m = StrictJson.parseObject(l.getBytes(StandardCharsets.UTF_8)); } catch (RuntimeException e) { continue; }
+                if (!(m.get("at") instanceof Long at) || at < since) continue;
+                String ev = String.valueOf(m.get("event")), ip = clean(m.get("ip"), 60);
+                switch (ev) {
+                    case "login.ok" -> ok.merge(clean(m.get("name"), 40) + "  " + ip + place(ip), 1, Integer::sum);
+                    case "login.fail" -> { fail++; from.add(ip); }
+                    case "login.blocked" -> ban++;
+                    default -> { if (NOW.contains(ev) && !ev.equals("login.resume") && !ev.equals("load.ok")) other.merge(title(ev), 1, Integer::sum); }
+                }
+            }
+        }
+        StringBuilder b = new StringBuilder("服务器：" + s.name + "\n身份：" + adminId + "\n时间：" + time(since, s.zone) + " 起 24 小时\n\n【登录成功】").append(ok.isEmpty() ? "没有" : "").append('\n');
+        ok.entrySet().stream().limit(30).forEach(e -> b.append("  ").append(e.getKey()).append("  ").append(e.getValue()).append(" 次连接\n"));
+        if (ok.size() > 30) b.append("  另有 ").append(ok.size() - 30).append(" 个来源\n");
+        b.append("\n【登录失败】").append(fail).append(" 次，来自 ").append(from.size()).append(" 个 IP；封锁 ").append(ban).append(" 次\n");
+        if (!other.isEmpty()) { b.append("\n【其他事件】\n"); other.forEach((k, v) -> b.append("  ").append(k).append("  ").append(v).append(" 次\n")); }
+        return b.toString();
     }
 
     private static void pause() { try { Thread.sleep(5_000); } catch (InterruptedException ignored) { } }
@@ -286,7 +388,25 @@ public final class Notifier {
             case "login.ok" -> "登录成功"; case "login.resume" -> "会话换了来源 IP"; case "keys.changed" -> "登录证书名单有变化"; case "revoked" -> "授权已撤销，连接已断开";
             case "config" -> "网关设置被修改"; case "config.denied" -> "有人试图修改网关设置，签名无效";
             case "start" -> "网关启动（服务器重启、升级或异常恢复）"; case "audit.broken" -> "审计日志不完整，可能被改动过";
-            case "net.exit" -> "网络进程异常退出，已自动重启"; default -> "登录失败";
+            case "net.exit" -> "网络进程异常退出，已自动重启";
+            case "load.high" -> "负载偏高"; case "load.busy" -> "负载过高"; case "load.ok" -> "负载恢复正常"; case "disk.low" -> "磁盘空间不足"; case "traffic.high" -> "流量异常";
+            case "port.new" -> "出现新的监听端口"; case "port.changed" -> "端口换了程序"; case "proc.temp" -> "有程序从临时目录运行";
+            default -> "登录失败";
+        };
+    }
+
+    /** 监控事件的内容；其他事件返回空。 */
+    private static String describe(Map<String, Object> m) {
+        String ev = String.valueOf(m.get("event")), what = "mem".equals(m.get("what")) ? "内存" : "CPU", prog = clean(m.get("program"), 100), unit = clean(m.get("unit"), 60);
+        return switch (ev) {
+            case "load.high", "load.busy" -> what + " " + m.get("value") + "%，已持续 " + m.get("minutes") + " 分钟" + (Boolean.TRUE.equals(m.get("busy")) ? "\n  处理：访客暂时收到 503；管理登录不受影响，恢复后自动放开" : "") + (clean(m.get("top"), 300).isEmpty() ? "" : "\n  占用最多：" + clean(m.get("top"), 300));
+            case "load.ok" -> what + " 降到 " + m.get("value") + "%，这次持续了 " + m.get("minutes") + " 分钟";
+            case "disk.low" -> "只剩 " + m.get("freeMb") + " MB（" + m.get("value") + "%）。写满后很多程序会停止工作";
+            case "traffic.high" -> "最近 10 分钟平均 " + m.get("mbps") + " Mbps（收 " + m.get("in") + "，发 " + m.get("out") + "），最近 7 天平均 " + m.get("average") + " Mbps";
+            case "port.new", "port.changed" -> m.get("proto") + " " + m.get("port") + ("lan".equals(m.get("scope")) ? "（只在内网）" : "（可能从外网访问）") + "，类型：" + qcc.gateway.admin.Watch.kind(String.valueOf(m.get("kind")))
+                    + "\n  程序：" + (prog.isEmpty() ? "未知" : prog) + (unit.isEmpty() ? "" : "\n  服务：" + unit) + (clean(m.get("exe"), 200).isEmpty() ? "" : "\n  文件：" + clean(m.get("exe"), 200));
+            case "proc.temp" -> clean(m.get("exe"), 200) + "（进程 " + m.get("pid") + "）" + (unit.isEmpty() ? "" : "\n  服务：" + unit) + "\n  正常软件很少这样运行，挖矿和后门程序经常这样做";
+            default -> "";
         };
     }
 
@@ -306,7 +426,7 @@ public final class Notifier {
         items.sort(java.util.Comparator.comparingInt(x -> RANK.indexOf(String.valueOf(x.get(0).get("event")))));
         StringBuilder b = new StringBuilder("服务器：" + s.name + "\n身份：" + adminId + "\n");
         String subject = null;
-        boolean advise = false;
+        boolean advise = false, check = false;
         for (List<Map<String, Object>> x : items) {
             Map<String, Object> m = x.get(0);
             String ev = String.valueOf(m.get("event")), who = clean(m.get("name"), 40), ip = clean(m.get("ip"), 60);
@@ -318,12 +438,17 @@ public final class Notifier {
             if (m.get("version") != null) b.append("  版本：").append(clean(m.get("version"), 20)).append('\n');
             for (String k : List.of("added", "removed", "changed", "detail")) if (!clean(m.get(k), 400).isEmpty())
                 b.append(k.equals("added") ? "  新增：" : k.equals("removed") ? "  删除：" : k.equals("detail") ? "  内容：" : "  修改：").append(clean(m.get(k), 400)).append('\n');
+            if (!describe(m).isEmpty()) b.append("  内容：").append(describe(m)).append('\n');
+            if (m.get("fresh") != null) b.append("country".equals(m.get("fresh")) ? "  注意：这张证书第一次从这个国家登录\n" : "  注意：这张证书第一次从这个网络登录\n");
             b.append("  审计序号：").append(String.join("、", new LinkedHashSet<>(x.stream().map(y -> "#" + y.get("n")).toList()))).append('\n');
+            check |= ev.startsWith("port.") || ev.equals("proc.temp");
             advise |= ev.equals("login.ok") || ev.equals("login.resume") || ev.equals("keys.changed") || ev.startsWith("config");
             if (subject == null) subject = switch (ev) {
-                case "login.ok" -> "登录成功：" + who + " 来自 " + ip + place(ip);
+                case "login.ok" -> ("country".equals(m.get("fresh")) ? "从新的国家登录：" : "登录成功：") + who + " 来自 " + ip + place(ip);
                 case "login.resume" -> "会话换了来源 IP：" + who + " 来自 " + ip + place(ip);
                 case "start" -> "网关启动";
+                case "port.new", "port.changed" -> title(ev) + "：" + m.get("proto") + " " + m.get("port");
+                case "load.high", "load.busy" -> title(ev) + "：" + ("mem".equals(m.get("what")) ? "内存 " : "CPU ") + m.get("value") + "%";
                 default -> title(ev);
             };
         }
@@ -335,6 +460,7 @@ public final class Notifier {
         }
         if (lost > 0) b.append("\n另有 ").append(lost).append(" 条事件没有列出，见审计日志。\n");
         if (advise) b.append("\n不是你本人操作时：立即用 Qcc_term 登录，执行 qccgw remove <证书地址>，最多 60 秒内断开对方，然后检查这台服务器。\n");
+        if (check) b.append("\n如果是你自己安装或升级的程序，可以忽略，以后不再通报它。不认识时：在 Qcc_term 的“网关设置 → 概览”里禁止外部访问或停止它，然后检查这台服务器。\n");
         if (subject == null) subject = nf + nb > 0 ? "登录失败 " + nf + " 次" + (nb > 0 ? "，封锁 " + nb + " 个来源" : "") : title("net.exit");
         int more = items.size() - 1;
         return new String[]{"[" + s.name + "] " + subject + (more > 0 ? " 等 " + (more + 1) + " 项" : ""), b.toString()};

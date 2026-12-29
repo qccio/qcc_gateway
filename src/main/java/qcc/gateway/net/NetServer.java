@@ -81,11 +81,43 @@ public final class NetServer implements Handshake.Auth {
                 var o = new java.io.DataOutputStream(a.out);
                 o.writeUTF("#guard");
                 for (String l : guard.lines()) if (l.startsWith("ban ")) out.offer(l);
+                stats = out;
                 Thread w = Thread.ofVirtual().start(() -> { try { while (true) o.writeUTF(out.take()); } catch (IOException | InterruptedException e) { a.close(); } });
-                try { while (true) guard.apply(a.in.readUTF(), System.currentTimeMillis()); } finally { w.interrupt(); }
+                try {
+                    while (true) {
+                        String l = a.in.readUTF();
+                        if (l.startsWith("busy ")) {
+                            boolean b = l.equals("busy 1");
+                            if (b != overload) log.info(b ? "负载过高：访客暂时收到 503" : "负载恢复正常");
+                            overload = b;
+                        } else guard.apply(l, System.currentTimeMillis());
+                    }
+                } finally { w.interrupt(); overload = false; }
             } catch (IOException | RuntimeException ignored) { }
             try { Thread.sleep(3_000); } catch (InterruptedException e) { return; }
         }
+    }
+
+    /** 管理进程判断负载过高：访客收到 503；名单里的证书和管理入口不受影响。 */
+    public volatile boolean overload;
+
+    // ═══ 访问统计：每分钟报给管理进程，用于每日报告 ═══════════════════
+
+    private volatile java.util.Queue<String> stats;
+    private static final class Visit { long times, bytes, day; final Set<String> from = new java.util.HashSet<>(); }
+    private final Map<String, Visit> visits = new ConcurrentHashMap<>();
+
+    private void visit(Target t, String ip) {
+        Visit v = visits.computeIfAbsent(t.name(), k -> new Visit());
+        long d = System.currentTimeMillis() / 86_400_000;
+        synchronized (v) { if (v.day != d) { v.day = d; v.from.clear(); } v.times++; if (v.from.size() < 100_000) v.from.add(Link.ipKey(ip)); }
+    }
+    private java.util.function.LongConsumer count(Target t) { return n -> { Visit v = visits.get(t.name()); if (v != null) synchronized (v) { v.bytes += n; } }; }
+
+    private void report() {
+        var q = stats;
+        if (q == null) return;
+        visits.forEach((n, v) -> { synchronized (v) { if (v.times + v.bytes > 0 && q.offer("stat " + n + " " + v.times + " " + v.bytes + " " + v.from.size())) v.times = v.bytes = 0; } });
     }
 
     private record Bucket(double left, long at) {}
@@ -282,6 +314,7 @@ public final class NetServer implements Handshake.Auth {
             Stream.only(req, Set.of("kind", "host", "port"));
             if (!(req.get("host") instanceof String h) || !(req.get("port") instanceof Long port)) throw new Err(Err.BAD_MESSAGE, "缺少中转地址");
             if (!relay.allowed(p.addr())) throw deny(p, struck);
+            if (overload && visitor(p.addr())) throw new Err(Err.OVERLOADED, "节点繁忙", 60_000);
             relay.open(s, p.addr(), h, port);
             return;
         }
@@ -291,7 +324,13 @@ public final class NetServer implements Handshake.Auth {
         // 目标不存在、类型不符、没有权限：对外回答相同
         if (t == null || !(t.http() ? "http" : "tcp").equals(req.get("kind")) || !(t.access().isEmpty() || (p.addr() != null && t.access().contains(p.addr()))))
             throw deny(p, struck);
-        if (t.http()) Forward.http(s, t, p.ip(), p.addr(), cfg.forwardedProto); else Forward.tcp(s, t);
+        if (overload && visitor(p.addr())) {
+            if (!t.http()) throw new Err(Err.OVERLOADED, "节点繁忙", 60_000);
+            Forward.busy(s);
+            return;
+        }
+        visit(t, p.ip());
+        if (t.http()) Forward.http(s, t, p.ip(), p.addr(), cfg.forwardedProto, count(t)); else Forward.tcp(s, t, count(t));
     }
 
     /** 证书不在这个目标或中转的名单里。一条连接只记一次：一个网页会同时发出很多请求。 */
@@ -331,9 +370,12 @@ public final class NetServer implements Handshake.Auth {
 
     @Override public boolean still(Handshake.Principal p) { return System.currentTimeMillis() < p.expiresAt(); }
 
+    private long reported;
+
     private void expire() {
         while (true) try {
             Thread.sleep(Math.min(15_000, visitorIdleMs));
+            if (System.currentTimeMillis() - reported > 60_000) { reported = System.currentTimeMillis(); report(); }
             for (Handshake.Accepted a : live.keySet()) {
                 if (!still(a.who())) a.conn().goaway(8, "会话到期，请重新登录");
                 else if (visitor(a.who().addr()) && a.conn().idleMs() > visitorIdleMs) a.conn().close("长时间没有打开网页");      // 客户端下次使用时自动重连

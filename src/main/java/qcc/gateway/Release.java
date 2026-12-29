@@ -36,7 +36,7 @@ import java.util.Map;
  * 平时用 deploy/release.sh 一次完成编译、签名和发布。
  */
 public final class Release {
-    public static final String PRODUCT = "qcc_gateway", VERSION = "0.7.2";
+    public static final String PRODUCT = "qcc_gateway", VERSION = "0.8.0";
     /** 发布者地址。自己编译、自己发布时换成自己的；为空时不接受任何签名。 */
     public static final String ADDRESS = "QXwepeSPEVNS4F22QL4xKTMgDyv8cwode8";
     private static final int ITER = 600_000;

@@ -42,15 +42,17 @@ public final class Manage {
     /** file = 配置文件；reload = 让新的端口映射生效。 */
     public void enable(Path file, Reload reload) { this.file = file; this.reload = reload; }
 
-    static final Set<String> READ = Set.of("overview", "mail", "events", "maps", "relay"), WRITE = Set.of("map.set", "map.del", "relay.set", "mail.login", "mail.set", "mail.test", "mail.off");
+    static final Set<String> READ = Set.of("overview", "mail", "events", "maps", "relay", "watch"), WRITE = Set.of("port.stop", "port.block", "port.unblock", "port.mark", "port.unmark", "watch.set", "map.set", "map.del", "relay.set", "mail.login", "mail.set", "mail.test", "mail.off");
     private final GatewayConfig cfg;
     private final String adminId;
     private final Access access;
     private final Audit audit;
+    private final Ports ports;
+    private final Watch watch;
     /** 测试时替换。 */
     public Notifier.Opener opener = Notifier::qmail;
 
-    Manage(GatewayConfig cfg, String adminId, Access access, Audit audit) { this.cfg = cfg; this.adminId = adminId; this.access = access; this.audit = audit; }
+    Manage(GatewayConfig cfg, String adminId, Access access, Audit audit, Ports ports, Watch watch) { this.cfg = cfg; this.adminId = adminId; this.access = access; this.audit = audit; this.ports = ports; this.watch = watch; }
 
     public static byte[] text(String adminId, String addr, String op, String args, String nonce) {
         try {
@@ -63,7 +65,7 @@ public final class Manage {
         if (!access.allowed(p.addr(), "root")) throw new Err(Err.PERMISSION, "只有可以使用 root 的证书才能查看和修改网关设置");
         String op = String.valueOf(q.get("op"));
         if (READ.contains(op)) {
-            byte[] b = Json.write(switch (op) { case "overview" -> overview(); case "mail" -> mail(); case "maps" -> maps(); case "relay" -> relay(); default -> events(); }).getBytes(StandardCharsets.UTF_8);
+            byte[] b = Json.write(switch (op) { case "overview" -> overview(); case "mail" -> mail(); case "maps" -> maps(); case "relay" -> relay(); case "watch" -> watch.info(); default -> events(); }).getBytes(StandardCharsets.UTF_8);
             s.opened("ok", true);
             s.write(b);
             s.eof();
@@ -104,7 +106,8 @@ public final class Manage {
         m.put("boot", Inspect.bootEnabled());
         m.put("ssh", Inspect.ssh());
         m.put("relay", (file == null ? cfg : GatewayConfig.load(file)).relayMode);
-        m.put("ports", Inspect.portMaps(cfg.port));
+        m.put("ports", ports.maps(5_000));
+        m.put("busy", watch.busy());
         long bad;
         try { bad = Audit.verify(home.resolve("audit.log")); } catch (IOException | RuntimeException e) { bad = -1; }
         m.put("auditOk", bad == 0);
@@ -117,8 +120,8 @@ public final class Manage {
         try {
             Notifier.Settings s = Notifier.settings(cfg.path(""));
             m.put("on", s != null);
-            if (s != null) { m.put("from", s.from()); m.put("to", String.join(",", s.to())); m.put("name", s.name()); m.put("zone", s.zone().getId()); }
-            else m.put("name", Notifier.hostname());
+            if (s != null) { m.put("from", s.from()); m.put("to", String.join(",", s.to())); m.put("name", s.name()); m.put("zone", s.zone().getId()); m.put("digest", String.join(",", s.digest().stream().map(String::valueOf).toList())); m.put("report", s.report() < 0 ? "" : String.valueOf(s.report())); }
+            else { m.put("name", Notifier.hostname()); m.put("digest", ""); m.put("report", "8"); }                 // 还没启用时的建议值
             Map<String, Object> st = s == null ? null : Notifier.state(cfg.path(""));
             if (st != null) m.put("state", st);
         } catch (IOException | RuntimeException e) { m.put("on", false); m.put("error", String.valueOf(e.getMessage())); }
@@ -137,7 +140,7 @@ public final class Manage {
             for (int i = l.length - 1; i >= (from > 0 ? 1 : 0) && out.size() < 200; i--) try {
                 Map<String, Object> e = new java.util.LinkedHashMap<>(StrictJson.parseObject(l[i].getBytes(StandardCharsets.UTF_8)));
                 String ev = String.valueOf(e.get("event"));
-                if (ev.startsWith("login.") || ev.startsWith("keys.") || ev.startsWith("config") || Set.of("revoked", "start", "stop", "net.exit", "audit.broken").contains(ev)) {
+                if (ev.startsWith("login.") || ev.startsWith("keys.") || ev.startsWith("config") || Set.of("revoked", "start", "stop", "net.exit", "audit.broken", "disk.low", "traffic.high", "proc.temp").contains(ev) || ev.startsWith("load.") || ev.startsWith("port.")) {
                     e.remove("prev");
                     if (e.get("ip") instanceof String ip) { e.put("country", Geo.country(ip)); e.put("cc", Geo.code(ip)); }
                     out.add(e);
@@ -185,6 +188,7 @@ public final class Manage {
             text = GatewayConfig.edit(text, name, l);
             t = GatewayConfig.parse(text, cfg.home).targets.get(name);             // 整份配置核对通过才保存
         }
+        if (t != null && t.listen() != 0 && ports.blocked("tcp", t.listen())) throw new IllegalArgumentException("端口 " + t.listen() + " 已设为禁止外部访问，请先解除");
         if (text.equals(old)) return "没有变化";
         Notifier.write(file, text);
         audit.write("config", "addr", p.addr(), "name", p.name(), "ip", p.ip(), "detail", t == null ? "删除端口映射 " + name
@@ -219,6 +223,42 @@ public final class Manage {
         return "已保存";
     }
 
+    // ═══ 端口：停止程序、禁止外部访问、标记 ═════════════════════════
+
+    private String port(String op, Map<String, Object> a, Handshake.Principal p) throws Exception {
+        String proto = str(a, "proto");
+        long n = num(a, "port");
+        if (!proto.matches("tcp|udp") || n < 1 || n > 65535) throw new IllegalArgumentException("端口必须是 1–65535");
+        int port = (int) n;
+        String r, what = proto + " " + port;
+        switch (op) {
+            case "port.stop" -> {
+                Stream.only(a, Set.of("proto", "port", "pid", "start", "off"));
+                String done;
+                try { r = ports.stop(proto, port, num(a, "pid"), num(a, "start"), Boolean.TRUE.equals(a.get("off"))); done = "停止端口 " + what + " 上的程序：" + r; }
+                catch (RuntimeException e) { audit.write("config", "addr", p.addr(), "name", p.name(), "ip", p.ip(), "detail", "停止端口 " + what + " 上的程序没有成功：" + e.getMessage()); throw e; }
+                what = done;
+            }
+            case "port.block", "port.unblock" -> {
+                Stream.only(a, Set.of("proto", "port"));
+                r = ports.block(proto, port, op.equals("port.block"));
+                what = (op.equals("port.block") ? "禁止外部访问端口 " : "恢复外部访问端口 ") + what;
+            }
+            case "port.mark" -> {
+                Stream.only(a, Set.of("proto", "port", "pid", "start", "kind", "note", "node"));
+                r = ports.mark(proto, port, num(a, "pid"), num(a, "start"), str(a, "kind"), str(a, "note"), str(a, "node").strip(), p.name());
+                what = "标记端口 " + what + " 为已确认";
+            }
+            default -> {
+                Stream.only(a, Set.of("proto", "port"));
+                r = ports.unmark(proto, port);
+                what = "取消标记端口 " + what;
+            }
+        }
+        if (!r.equals("没有变化")) audit.write("config", "addr", p.addr(), "name", p.name(), "ip", p.ip(), "detail", what);
+        return r;
+    }
+
     /** 本机防火墙开着时放行新端口；服务商后台的防火墙只能由用户处理。 */
     private static String firewall(int port) {
         if (Inspect.run("ufw", "status").contains("Status: active")) { Inspect.run("ufw", "allow", port + "/tcp"); return "，已在 ufw 放行 " + port; }
@@ -241,6 +281,13 @@ public final class Manage {
         switch (op) {
             case "map.set", "map.del" -> { return map(op, a, p); }
             case "relay.set" -> { return relay(a, p); }
+            case "port.stop", "port.block", "port.unblock", "port.mark", "port.unmark" -> { return port(op, a, p); }
+            case "watch.set" -> {
+                Stream.only(a, Set.of("warn", "limit", "recover", "mem", "busy", "disk", "times", "mbps", "ports"));
+                watch.save(new Watch.Settings((int) num(a, "warn"), (int) num(a, "limit"), (int) num(a, "recover"), (int) num(a, "mem"), Boolean.TRUE.equals(a.get("busy")), (int) num(a, "disk"), (int) num(a, "times"), (int) num(a, "mbps"), Boolean.TRUE.equals(a.get("ports"))));
+                audit.write("config", "addr", p.addr(), "name", p.name(), "ip", p.ip(), "detail", "修改监控设置");
+                return "已保存";
+            }
             case "mail.test" -> {
                 Stream.only(a, Set.of());
                 Notifier.test(home, adminId, opener);
@@ -256,7 +303,7 @@ public final class Manage {
             }
             case "mail.set", "mail.login" -> {
                 boolean login = op.equals("mail.login");
-                Stream.only(a, login ? Set.of("code", "password", "to", "name", "zone") : Set.of("to", "name", "zone"));
+                Stream.only(a, login ? Set.of("code", "password", "to", "name", "zone", "digest", "report") : Set.of("to", "name", "zone", "digest", "report"));
                 String to = str(a, "to"), name = str(a, "name"), zone = str(a, "zone");
                 Notifier.Settings was = old;
                 // 换发件邮箱会替换原来的会话，所以在此之前通知
@@ -268,6 +315,7 @@ public final class Manage {
                     if (old == null) throw new IllegalArgumentException("还没有授权发件邮箱");
                     Notifier.save(home, old.from(), to, name, zone);
                 }
+                if (a.containsKey("digest") || a.containsKey("report")) Notifier.schedule(home, str(a, "digest"), str(a, "report"));      // 旧版 Qcc_term 不发送这两项
                 Notifier.Settings now = Notifier.settings(home);
                 // 有人被移出收件人时，用原来的设置通知他们：否则攻击者登录后第一步就是换掉收件人
                 if (old != null && !login && !now.to().containsAll(old.to())) warn(old, "收件人被改为 " + String.join("、", now.to()), p);

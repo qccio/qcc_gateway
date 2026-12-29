@@ -127,7 +127,8 @@ public final class GatewayServer {
 
         Audit audit = new Audit(cfg.path("audit.log"));
         long bad = Audit.verify(cfg.path("audit.log"));
-        new Notifier(cfg.path(""), admin.addr(), null).start(audit, cfg.path("audit.log"));
+        Notifier mail = new Notifier(cfg.path(""), admin.addr(), null);
+        mail.start(audit, cfg.path("audit.log"));
         if (bad != 0) { log.warn("审计日志从第 " + bad + " 行开始不一致：可能被改动过"); audit.write("audit.broken", "line", bad); }
         audit.write("start", "version", Release.VERSION, "nodeId", nodeKey[0].addr(), "adminId", admin.addr());
         Access access = new Access(cfg, audit);
@@ -150,6 +151,8 @@ public final class GatewayServer {
             if (child[0] != null) child[0].destroy();
         });
         srv.start(sock);
+        mail.daily = srv.watch::report;
+        srv.watch.start();
         if (run("chgrp", cfg.netUser, runDir.toString(), sock.toString()) != 0) throw new IllegalStateException("设置运行目录权限失败");
         Files.setPosixFilePermissions(sock, PosixFilePermissions.fromString("rw-rw----"));
         Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwxr-x---"));

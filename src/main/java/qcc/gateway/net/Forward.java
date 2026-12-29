@@ -41,28 +41,38 @@ final class Forward {
 
     // ═══ tcp ══════════════════════════════════════════════════════
 
-    static void tcp(Stream s, Target t) throws Exception {
+    static void tcp(Stream s, Target t, java.util.function.LongConsumer bytes) throws Exception {
         try (Socket k = connect(t, s)) {
             s.opened("ok", true);
             Thread up = Thread.ofVirtual().start(() -> {
                 try { byte[] b; OutputStream o = k.getOutputStream(); while ((b = s.read()) != null) o.write(b); k.shutdownOutput(); }
                 catch (IOException e) { close(k); }
             });
-            down(k.getInputStream(), s);
+            down(k.getInputStream(), s, bytes);
             s.eof();
             up.join();
         }
     }
 
-    private static void down(InputStream in, Stream s) throws IOException {
+    private static void down(InputStream in, Stream s, java.util.function.LongConsumer bytes) throws IOException {
         byte[] b = new byte[16 * 1024];
         int n;
-        while ((n = in.read(b)) >= 0) s.write(b, 0, n);
+        while ((n = in.read(b)) >= 0) { s.write(b, 0, n); bytes.accept(n); }
     }
 
     // ═══ http ═════════════════════════════════════════════════════
 
-    static void http(Stream s, Target t, String ip, String addr, String proto) throws Exception {
+    /** 服务器太忙：不打扰应用，直接回答 503。浏览器和应用都认识它，知道稍后再来或换一个节点。 */
+    static void busy(Stream s) throws Exception {
+        s.opened("ok", true);
+        byte[] m = ("<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>503</title><body style=\"font-family:sans-serif;text-align:center;padding:15vh 1em\">"
+                + "<h1>503</h1><p>The server is busy. Please try again in a moment.</p><p>服务器繁忙，请稍后再试。</p>").getBytes(StandardCharsets.UTF_8);
+        s.write(("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + m.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        s.write(m);
+        s.eof();
+    }
+
+    static void http(Stream s, Target t, String ip, String addr, String proto, java.util.function.LongConsumer bytes) throws Exception {
         StreamIn in = new StreamIn(s);
         s.opened("ok", true);
         Head h = Head.read(in);
@@ -71,20 +81,20 @@ final class Forward {
             OutputStream o = k.getOutputStream();
             o.write(req.getBytes(StandardCharsets.ISO_8859_1));
             o.flush();
-            if (h.upgrade != null) { upgrade(s, in, k); return; }
+            if (h.upgrade != null) { upgrade(s, in, k, bytes); return; }
             Thread.ofVirtual().start(() -> {
                 boolean ok = true;
                 try { h.body(in, o); o.flush(); } catch (Err e) { s.reset(e.code, e.getMessage()); return; } catch (IOException e) { ok = false; }
                 // 请求体之后的多余字节（夹带的第二个请求）直接丢弃，绝不发给应用
                 try { while (s.read() != null) { } } catch (IOException ignored) { }
             });
-            down(k.getInputStream(), s);
+            down(k.getInputStream(), s, bytes);
             s.eof();
         }
     }
 
     /** 只有应用回应 101 之后，客户端后续字节才会转给应用。 */
-    private static void upgrade(Stream s, StreamIn in, Socket k) throws IOException {
+    private static void upgrade(Stream s, StreamIn in, Socket k, java.util.function.LongConsumer bytes) throws IOException {
         InputStream r = k.getInputStream();
         ByteArrayOutputStream head = new ByteArrayOutputStream();
         int c;
@@ -95,7 +105,7 @@ final class Forward {
             try { byte[] b = new byte[16 * 1024]; int n; OutputStream o = k.getOutputStream(); while ((n = in.read(b)) >= 0) o.write(b, 0, n); k.shutdownOutput(); }
             catch (IOException e) { close(k); }
         });
-        down(r, s);
+        down(r, s, bytes);
         s.eof();
     }
 

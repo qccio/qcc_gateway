@@ -37,6 +37,8 @@ public final class AdminServer {
     private final Shells shells;
     private final FileOps files;
     public final Manage manage;
+    public final Watch watch;
+    private final Logins logins;
     private final Handshake.Resumes resumes;
     private final Map<Handshake.Accepted, Boolean> live = new ConcurrentHashMap<>();
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> { Thread t = new Thread(r, "admin-timer"); t.setDaemon(true); return t; });
@@ -46,7 +48,10 @@ public final class AdminServer {
         this.cfg = cfg; this.me = me; this.access = access; this.audit = audit;
         this.shells = new Shells(cfg.sessionResume ? 600_000 : 0, audit);
         this.files = new FileOps(audit);
-        this.manage = new Manage(cfg, me.addr(), access, audit);
+        Ports ports = new Ports(cfg.path(""), cfg.port);
+        this.watch = new Watch(cfg.path(""), audit, ports, b -> { for (var q : peers) q.offer("busy " + (b ? 1 : 0)); });
+        this.logins = new Logins(cfg.path("logins.json"));
+        this.manage = new Manage(cfg, me.addr(), access, audit, ports, watch);
         this.resumes = new Handshake.Resumes(cfg.sessionResume);
         access.guard.onChange((k, line) -> {
             for (var q : peers) q.offer(line);
@@ -63,11 +68,13 @@ public final class AdminServer {
         var q = new java.util.concurrent.LinkedBlockingQueue<String>(200_000);
         peers.add(q);
         q.addAll(access.guard.lines());
+        q.add("busy " + (watch.busy() ? 1 : 0));
         var o = new java.io.DataOutputStream(l.out);
         Thread w = Thread.ofVirtual().start(() -> { try { while (true) o.writeUTF(q.take()); } catch (IOException | InterruptedException e) { l.close(); } });
         try {
             while (true) {
                 String s = l.in.readUTF();
+                if (s.startsWith("stat ")) { watch.visit(s); continue; }
                 if (!s.startsWith("ban ")) continue;
                 Guard.Ban b = access.guard.apply(s, System.currentTimeMillis());
                 if (b != null) access.blocked(b);
@@ -144,7 +151,7 @@ public final class AdminServer {
             Handshake.Accepted a = Handshake.accept(l, first, me, access, resumes);
             Handshake.Principal p = a.who();
             long left = Math.round(Math.max(0, p.expiresAt() - System.currentTimeMillis()) / 60_000.0);
-            audit.write(a.resumed() ? "login.resume" : "login.ok", "addr", p.addr(), "name", p.name(), "ip", ip, "device", p.device(), "minutes", left);
+            audit.write(a.resumed() ? "login.resume" : "login.ok", "addr", p.addr(), "name", p.name(), "ip", ip, "device", p.device(), "minutes", left, "fresh", logins.fresh(p.addr(), ip));
             live.put(a, true);
             a.conn().run((s, req) -> open(s, req, p), () -> {
                 live.remove(a);

@@ -254,6 +254,11 @@ public final class GatewaySelfTest {
         maps(Files.createTempDirectory(home, "map"));
         System.out.println("12. 中转");
         relays(Files.createTempDirectory(home, "rl"));
+        System.out.println("13. 端口识别与监控");
+        qcc.gateway.admin.WatchSelfTest.run(Files.createTempDirectory(home, "wt"), GatewaySelfTest::ok);
+        System.out.println("14. 负载过高与邮件时段");
+        if (linux) busy(Files.createTempDirectory(home, "bz"));
+        schedule(Files.createTempDirectory(home, "sc"));
         System.out.println("通过 " + pass + "，失败 " + fail + "（未覆盖：" + (linux ? "" : "管理端设置、") + "双进程启动、终端、文件管理）");
         System.exit(fail == 0 ? 0 : 1);
     }
@@ -471,6 +476,13 @@ public final class GatewaySelfTest {
         c.manage("map.del", "{\"name\":\"web\"}", w, adm.addr());
         until(() -> reloads[0] == 3);
         ok("删除端口映射", reloads[0] == 3 && GatewayConfig.load(conf).targets.isEmpty());
+        String ws = "{\"warn\":70,\"limit\":85,\"recover\":60,\"mem\":96,\"busy\":false,\"disk\":5,\"times\":4,\"mbps\":50,\"ports\":true}";
+        c.manage("watch.set", ws, w, adm.addr());
+        Map<String, Object> wi = c.manage("watch");
+        ok("监控设置：保存、读取，不合理的被拒绝", wi.get("warn").equals(70L) && wi.get("busy").equals(false) && wi.get("mbps").equals(50L) && code(() -> c.manage("watch.set", ws.replace("70", "90"), w, adm.addr())) == Err.IO && code(() -> c.manage("watch.set", ws, ops, adm.addr())) == Err.PERMISSION);
+        ok("不能停止或禁止网关端口，写错端口被拒绝", code(() -> c.manage("port.block", "{\"proto\":\"tcp\",\"port\":" + cfg.port + "}", w, adm.addr())) == Err.IO && code(() -> c.manage("port.stop", "{\"proto\":\"tcp\",\"port\":" + cfg.port + ",\"pid\":1,\"start\":1,\"off\":false}", w, adm.addr())) == Err.IO
+                && code(() -> c.manage("port.block", "{\"proto\":\"tcp; reboot\",\"port\":80}", w, adm.addr())) == Err.IO && code(() -> c.manage("port.block", "{\"proto\":\"tcp\",\"port\":0}", w, adm.addr())) == Err.IO);
+        ok("端口列表标出网关自己", ((List<?>) c.manage("overview").get("ports")).stream().anyMatch(x -> Boolean.TRUE.equals(((Map<?, ?>) x).get("gateway")) && "gateway".equals(((Map<?, ?>) x).get("kind")) || Boolean.TRUE.equals(((Map<?, ?>) x).get("mine"))));
         try (var t = new java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))) {
             ok("端口与程序对应", qcc.gateway.admin.Inspect.ports().stream().anyMatch(p -> p.port() == t.getLocalPort() && p.scope().equals("local") && p.pid() == ProcessHandle.current().pid() && p.program().startsWith("qcc.gateway")));
         }
@@ -669,6 +681,99 @@ public final class GatewaySelfTest {
         Files.writeString(h.resolve("mail.properties"), "from=a@b.c\nto=x@y.z\nrcpt=1\n");
         ok("写错配置项会提示", qcc.gateway.Notifier.status(h).contains("rcpt"));
     }
+
+    /** 负载过高：访客 503，名单里的证书照常；统计报给管理进程。 */
+    static void busy(Path h) throws Exception {
+        var web = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        web.createContext("/", x -> { byte[] b = "hello".getBytes(); x.sendResponseHeaders(200, b.length); x.getResponseBody().write(b); x.close(); });
+        web.start();
+        int app = web.getAddress().getPort(), main = free();
+        Handshake.Identity node = GwClient.identity(MlDsa87.generate()), w = GwClient.identity(MlDsa87.generate());
+        GatewayConfig cfg = GatewayConfig.parse("bind=127.0.0.1\nport=" + main + "\ntarget.web=http://127.0.0.1:" + app + "\ntarget.web.access=public\ntarget.raw=tcp://127.0.0.1:" + app + "\ntarget.raw.access=public\ntarget.vip=http://127.0.0.1:" + app + "\ntarget.vip.access=" + w.addr() + "\n", h.toString());
+        // 模拟管理进程的套接字
+        Path sock = h.resolve("s");
+        ServerSocketChannel u = ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX);
+        u.bind(java.net.UnixDomainSocketAddress.of(sock));
+        var link = new java.util.concurrent.CompletableFuture<Link>();
+        Thread.ofPlatform().daemon(true).start(() -> { try { Link l = new Link(u.accept(), ""); l.in.readUTF(); link.complete(l); } catch (IOException e) { link.completeExceptionally(e); } });
+        var net = new NetServer(cfg, node, GwClient.identity(MlDsa87.generate()).addr(), sock);
+        Thread.ofPlatform().daemon(true).start(() -> { try { net.run(); } catch (Exception e) { e.printStackTrace(); } });
+        Link l = link.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        var o = new java.io.DataOutputStream(l.out);
+        String get = "GET / HTTP/1.1\nHost: x\n\n";
+        GwClient v = nodeLogin(main, node, null), k = nodeLogin(main, node, w);
+        boolean before = http(v, get).endsWith("hello");
+        o.writeUTF("busy 1");
+        until(() -> net.overload);
+        String b = http(v, get);
+        ok("负载过高：访客收到 503 和 Retry-After，应用没有被打扰", before && b.startsWith("HTTP/1.1 503 ") && b.contains("Retry-After: ") && code(() -> v.target("tcp", "raw")) == Err.OVERLOADED);
+        ok("名单里的证书照常访问", http(k, get).endsWith("hello"));
+        o.writeUTF("busy 0");
+        until(() -> !net.overload);
+        ok("恢复后自动放开", http(v, get).endsWith("hello"));
+        o.writeUTF("busy 1");
+        until(() -> net.overload);
+        l.close();
+        until(() -> !net.overload);
+        ok("与管理进程断开时不会一直停在 503", !net.overload);
+    }
+
+    /** 发送时段、每日报告、异地登录。 */
+    static void schedule(Path h) throws Exception {
+        List<String> out = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
+        int hour = java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC).getHour(), h1 = (hour + 3) % 24, h2 = (hour + 15) % 24;
+        boolean[] down = {false};
+        var n = new qcc.gateway.Notifier(h, "Qadmin", x -> new qcc.gateway.Notifier.Sender() {
+            @Override public List<String> send(List<String> to, String subject, String body) throws IOException { if (down[0]) throw new IOException("断网"); out.add(subject + "\n" + body); return List.of(); }
+            @Override public void keep() { }
+        });
+        n.gatherMs = 200; n.laterMs = 1_000; n.retryMs = 200; n.clock = now::get;
+        int[] asked = {0};
+        n.daily = () -> { asked[0]++; return "\n【负载】ok"; };
+        qcc.gateway.Notifier.save(h, "gw@qccio.com", "a@qccio.com", "测试机", "UTC");
+        qcc.gateway.Notifier.schedule(h, h2 + "," + h1, "" + h1);
+        var s = qcc.gateway.Notifier.settings(h);
+        ok("保存发送时段", s.digest().equals(List.of(Math.min(h1, h2), Math.max(h1, h2))) && s.report() == h1 && bad(() -> qcc.gateway.Notifier.schedule(h, "24", "")) && bad(() -> qcc.gateway.Notifier.schedule(h, "x", "")) && bad(() -> qcc.gateway.Notifier.schedule(h, "", "1,2")));
+        Path f = h.resolve("audit.log");
+        Audit a = new Audit(f);
+        n.start(a, f);
+        a.write("login.ok", "addr", "Q1", "name", "wang", "ip", "8.8.8.8", "device", "d", "minutes", 5L);
+        a.write("login.fail", "ip", "5.5.5.5", "reason", "签名错误");
+        Thread.sleep(1_600);
+        boolean held = out.isEmpty();
+        a.write("port.new", "proto", "tcp", "port", 4444L, "scope", "public", "program", "/tmp/x\n假的", "unit", "", "exe", "/tmp/x", "kind", "unknown", "level", "warn");
+        until(() -> out.size() == 1);
+        ok("一般事件等到时段，新端口立即发，并带上攒着的事件", held && out.size() == 1 && out.get(0).startsWith("[测试机] 出现新的监听端口：tcp 4444 等 ") && out.get(0).contains("wang") && !out.get(0).contains("\n假的") && out.get(0).contains("未识别"));
+        a.write("login.ok", "addr", "Q1", "name", "wang", "ip", "103.197.243.82", "device", "d2", "minutes", 5L, "fresh", "country");
+        until(() -> out.size() == 2);
+        ok("从新的国家登录立即发", out.size() == 2 && out.get(1).startsWith("[测试机] 从新的国家登录：wang") && out.get(1).contains("柬埔寨"));
+        a.write("load.busy", "what", "cpu", "value", 97L, "minutes", 5L, "busy", true, "top", "xmrig 390%");
+        until(() -> out.size() == 3);
+        ok("负载过高的邮件说明原因和处理", out.get(2).startsWith("[测试机] 负载过高：CPU 97%") && out.get(2).contains("xmrig 390%") && out.get(2).contains("503"));
+        a.write("start", "version", "x");
+        Thread.sleep(600);
+        boolean wait = out.size() == 3;
+        now.addAndGet(4 * 3_600_000);                              // 过了第一个时段
+        down[0] = true;
+        a.write("login.fail", "ip", "5.5.5.6", "reason", "签名错误");
+        until(() -> asked[0] == 1);
+        Thread.sleep(300);
+        down[0] = false;
+        now.addAndGet(120_000);
+        a.write("login.fail", "ip", "5.5.5.7", "reason", "签名错误");
+        until(() -> out.size() >= 5);
+        String all = String.join("\n\n", out.subList(3, out.size()));
+        ok("到时段后发出攒着的事件和每日报告；失败重试时统计不丢", wait && out.size() == 5 && all.contains("每日报告") && all.contains("【负载】ok") && all.contains("网关启动") && asked[0] == 1);
+        now.addAndGet(3_600_000);
+        a.write("login.fail", "ip", "5.5.5.8", "reason", "签名错误");
+        Thread.sleep(700);
+        ok("同一天只发一次每日报告", out.stream().filter(x -> x.contains("每日报告")).count() == 1);
+        String rep = out.stream().filter(x -> x.contains("每日报告")).findFirst().orElse("");
+        ok("每日报告的登录汇总", rep.contains("wang  8.8.8.8（美国）  1 次") && rep.contains("【登录失败】") && rep.contains("出现新的监听端口  1 次"));
+    }
+    interface Io { void run() throws Exception; }
+    static boolean bad(Io a) { try { a.run(); return false; } catch (IllegalArgumentException e) { return true; } catch (Exception e) { return false; } }
 
     static boolean closed(Socket k) { try { return k.getInputStream().read() < 0; } catch (java.net.SocketTimeoutException e) { return false; } catch (IOException e) { return true; } }
 
