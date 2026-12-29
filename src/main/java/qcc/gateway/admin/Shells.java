@@ -62,6 +62,22 @@ final class Shells {
 
     private static int dim(Map<String, Object> m, String k, int def) { return m.get(k) instanceof Long l && l >= 1 && l <= 1000 ? (int) (long) l : def; }
 
+    /**
+     * 打开从端并登录。语言与 SSH 登录一致：用系统设置的 LANG；没有设置、没有安装或不是 UTF-8 时用 C.UTF-8。
+     * 没有它，从终端启动的 Java 程序会按 ASCII 运行：日志里的中文变成问号，中文文件名打不开。
+     */
+    static final String LOGIN = """
+            umask 022; echo 0 >/proc/self/oom_score_adj; exec <"$0" >"$0" 2>&1
+            LANG=
+            for f in /etc/default/locale /etc/locale.conf; do
+              [ -n "$LANG" ] || LANG=$(sed -n 's/^ *LANG=//p' "$f" 2>/dev/null | tail -n 1 | tr -d "\\"' \\t\\r")
+            done
+            [ -n "$LANG" ] && [ "$(LC_ALL=$LANG locale charmap 2>/dev/null)" = UTF-8 ] || LANG=C.UTF-8
+            export LANG
+            if runuser --help 2>/dev/null | grep -q whitelist-environment; then exec runuser -w LANG -l "$1"; fi
+            exec runuser -l "$1"
+            """;
+
     private final class Shell {
         final String id = HexFormat.of().formatHex(java.security.SecureRandom.getSeed(8));
         final Handshake.Principal who;
@@ -81,7 +97,7 @@ final class Shells {
             try {
                 Libc.winsize(fd, cols, rows);
                 // 由 setsid 后的新会话首进程打开从端：它成为该会话的控制终端。绝不能由本 Java 进程打开（会变成网关自己的控制终端）
-                ProcessBuilder pb = new ProcessBuilder("setsid", "sh", "-c", "umask 022; echo 0 >/proc/self/oom_score_adj; exec <\"$0\" >\"$0\" 2>&1; exec runuser -l \"$1\"", Libc.slaveName(fd), user);
+                ProcessBuilder pb = new ProcessBuilder("setsid", "sh", "-c", LOGIN, Libc.slaveName(fd), user);
                 pb.environment().clear();
                 pb.environment().put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
                 pb.environment().put("TERM", term);
